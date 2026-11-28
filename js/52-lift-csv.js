@@ -158,18 +158,8 @@ var LIFT_CSV = (function () {
     setTimeout(function () { save('scores_' + stamp + '.csv', scoreCsv(rows)); }, 800);
   };
 
-  var btn = null;
-  function showBtn() {
-    try {
-      if (btn || !document.body) { if (btn) btn.style.display = ''; return; }
-      btn = document.createElement('button');
-      btn.textContent = '3D 점 CSV';
-      btn.title = 'lift0 · 다시 기르기 · 최종 중 사진에 가장 가까운 점 + 채점표 받기';
-      btn.style.cssText = 'position:fixed;right:12px;bottom:84px;z-index:9999;padding:8px 12px;border-radius:8px;border:0;background:#2E3A4E;color:#fff;font-size:13px;opacity:.85';
-      btn.onclick = function () { btn.disabled = true; btn.textContent = '계산 중…'; setTimeout(function () { try { L.download(); } finally { btn.disabled = false; btn.textContent = '3D 점 CSV'; } }, 30); };
-      document.body.appendChild(btn);
-    } catch (e) {}
-  }
+  /* (2026-11-29) 화면 버튼은 뺌 — 수집·채점은 53-lift-align이 계속 씀. 받기는 콘솔 LIFT_CSV.download() */
+  function showBtn() {}
 
   console.log(TAG + ' 설치 — lift0 대입마다 사본 저장(최대 ' + L.max + ') · LIFT_CSV.score() / LIFT_CSV.download() · 끄기 LIFT_CSV.on=false');
   return L;
