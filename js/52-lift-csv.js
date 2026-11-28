@@ -97,6 +97,7 @@ var LIFT_CSV = (function () {
     return { prec: avg('prec'), rec: avg('rec'), f1: avg('f1'), per: per, strands: strands.length, pts: nPts };
   }
 
+  L._scoreOne = scoreOne; L._refProbe = refProbe;   // 53-lift-align이 정렬 전후 F1 비교에 씀
   L.score = function () {
     var ref = refProbe();
     if (!ref) { console.warn(TAG + ' 사진 마스크 프로브가 없습니다 — 3D를 한 번 만든 뒤 다시'); return null; }
