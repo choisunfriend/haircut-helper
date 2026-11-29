@@ -1732,7 +1732,7 @@ var REGROW = (function () {
     woAbstain: false,       // (11-16) 하얗게 날아간 자리는 결 읽기 기권
     xfitJudge: false,       // (11-16) 카메라 맞추기 판정(배율·pitch·roll)
     vchkOn: false,          // (11-16) 사진마다 확인 — 진단만 하지만 느려서 같이 끔
-    aliveVote: 'isect',     // (11-16) 무게 투표 → 이미 교집합으로 되돌려 둔 값. 'vote' = 11-16 무게 투표
+    aliveVote: 'major',     // (2026-11-29) 다수결 — 한 장만 '밖'이라 해도 깎이던 것(교집합) 대신 보는 사진의 과반이 '밖'일 때만 깎음. 'isect' = 교집합 · 'vote' = 무게 투표 · (11-16) 무게 투표 → 이미 교집합으로 되돌려 둔 값. 'vote' = 11-16 무게 투표
     /* ====== 되돌림 끝 ====== */
   }, W.REGROW || {});
   var S = G.stats = null;
@@ -2468,8 +2468,30 @@ var REGROW = (function () {
       if (noW > 0) G._voteSaved = (G._voteSaved || 0) + 1;
       return yesW > 0 ? 1 : null;
     }
+    /* (2026-11-29 major) 다수결 — 사용자: "한장만 영역밖이라고해도 버려지는 부분들 때문에 영역이 많이 깎였어. 투표방식을 다수결로".
+     *   가림 없이 보는 사진마다 1표: 머리면 '안', 머리 영역에서 isectTolCm 넘게 떨어지면 '밖'(여유 안이면 기권).
+     *   밖 > 안 이면 밖(0) · 동점이면 살림 · 아무도 못 보면 null. 되돌리기 REGROW.aliveVote='isect' */
+    function majorHairSeenVisible(p) {
+      var yes = 0, no = 0, tol = G.isectTolCm || 0;
+      var vx = p.x / Es.a, vy = (p.y - CY) / Es.b, vz = p.z / Es.c, vl = Math.sqrt(vx * vx + vy * vy + vz * vz) || 1, fcMin = G.skinVisFc != null ? G.skinVisFc : 0.1;
+      for (var v = 0; v < cams.length; v++) { var c = cams[v]; if (!c.hull) continue;
+        if (G.isectFacing === true && (c.R[6] * vx + c.R[7] * vy + c.R[8] * vz) / vl < fcMin) continue;   // 교집합과 같게: 그 점을 등지거나 스치듯 보는 사진은 기권
+        var o = proj(c, p); if (!(o.z > 0)) continue;
+        if (o.ix < 0 || o.iy < 0 || o.ix >= c.iw || o.iy >= c.ih) continue;
+        if (camBlocked(c, p) || faceBlocks(c, p)) continue;
+        if (hairAt(c, o.ix, o.iy)) { yes++; continue; }
+        var h = c.hull, gx = Math.floor(o.ix / h.cp), gy = Math.floor(o.iy / h.cp);
+        var dcm = (gx < 0 || gy < 0 || gx >= h.gw || gy >= h.gh) ? 1e9 : h.D[gy * h.gw + gx] * (h.cmCell || 1);
+        if (dcm <= tol) continue;
+        no++;
+      }
+      if (no > yes) { G._isectNo = (G._isectNo || 0) + 1; if (yes > 0) G._voteSplit = (G._voteSplit || 0) + 1; return 0; }
+      if (no > 0) G._voteSaved = (G._voteSaved || 0) + 1;
+      return yes > 0 ? 1 : null;
+    }
     function allHairSeenVisible(p) {
-      if (G.aliveVote === 'vote') return voteHairSeenVisible(p);   // (11-16) 기본은 교집합(사용자: "넘침이 늘어났으면 내가 했던 교집합 규칙으로") · 무게 투표 켜기 REGROW.aliveVote='vote'
+      if (G.aliveVote === 'vote') return voteHairSeenVisible(p);
+      if (G.aliveVote === 'major') return majorHairSeenVisible(p);   // (11-16) 기본은 교집합(사용자: "넘침이 늘어났으면 내가 했던 교집합 규칙으로") · 무게 투표 켜기 REGROW.aliveVote='vote'
       var vx = p.x / Es.a, vy = (p.y - CY) / Es.b, vz = p.z / Es.c, vl = Math.sqrt(vx * vx + vy * vy + vz * vz) || 1, yes = 0, fcMin = G.skinVisFc != null ? G.skinVisFc : 0.1;
       /* (11-16) 기권은 가릴 때만 — 사용자: "가려진 자리는 기권". 예전엔 마주 보는 정도 < 0.1(등짐)도 기권이라 윤곽을 스치듯 보는 사진이 빠졌음
        *  (디버그 1112: 귀 뒤 옆머리 띠를 정면 사진이 실제로 보는데 기권 → 아무도 못 깎음). 되돌리기 REGROW.isectFacing=true */
