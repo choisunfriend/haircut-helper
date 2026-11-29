@@ -233,6 +233,7 @@ function perfPanelLines(){
   try{ out.push(...HEAD_HD.lines()); }catch(e){}          // (2026-11-16) 머리 조각(03b · 05)
   try{ out.push(...SIL_LEN.lines()); }catch(e){}          // (2026-11-16) 실루엣 길이(42) — 콘솔에만 찍히던 줄
   try{ out.push(...READ_STEPS.lines()); }catch(e){}       // 결 읽기 단계(34) — 건너기·채우기·정렬 전후
+  try{ out.push(...LIFT_DEPTH.lines()); }catch(e){}       // (2026-11-29) 깊이 주기(54) — 실루엣 yaw 맞춤 · 같은 가닥
   out.push(...COMB3D._panelLines());    // 빗질 3D(17a)
   out.push(...BODY_SEG_WAIT._panelLines()); // 사람 윤곽(03b)
   out.push(...FLY_TRIM._panelLines());  // 잔머리 정리(17a)

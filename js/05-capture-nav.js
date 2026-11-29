@@ -406,8 +406,15 @@ async function initCamera(){
  *   · 폰 회전 센서로 "지금 몇 도 돌았나"를 재서, 일정 각도마다 한 장씩 자동으로 뽑습니다(기본 30° 간격 12장 + ±45° 2장).
  *     각도 근처에서 여러 장 중 가장 선명한 것을 남깁니다(걸으면서 찍으면 흔들리므로).
  *   · 화면에 보여 주고 지금 흐름에 넣는 것은 4장(정면 0° · 좌 +45° · 우 −45° · 후면 180°) — 기존 슬롯에 그대로 들어갑니다.
- *     나머지는 "정보용"으로 state.shots360에 들고 있습니다(다시 기르기가 이 사진들까지 읽게 하는 것은 다음 단계 —
- *     실제 촬영본이 있어야 맞출 수 있습니다).
+ *     나머지는 "정보용"으로 state.shots360에 들고 있습니다(13b VIEWS360이 맞는 것만 형태 계산에 넣음).
+ *   · (2026-11-29 정리) 사용자: "45도까지는 측정이 가능하니까 거기에 맞는 사진을 쓰고 나머지 5장은 가속도 센서와 프레임을 활용해서
+ *       원하는 각도 인근의 프레임을 5개 뽑은 다음에 가장 적당한 사진을 한장 뽑으면 돼 … 프레임이 있다는 거는 그 중 깨끗한 것도 쓰지만,
+ *       몇 장을 겹침으로 해서 노이즈 제거도 하려고 한 거야."
+ *     ① 정면·좌 45°·우 45° = 얼굴로 잰 장(frontSeek · sideSeek) — 이제 이 장들도 바로 뒤 연속 프레임을 겹쳐 잡음을 줄임(예전엔 한 장 그대로).
+ *     ② 나머지 5장(뒤 180° · ±90° · ±135°) = 센서(회전량·두 정면/±45° 기준점으로 고친 각도)로 그 각도 근처 프레임 nearN(5)장을 모아
+ *        가장 적당한 한 장(선명도 · 겹쳐 만든 장 우대 · 목표 각도와 가까움 · 정면과 같은 카메라 상태)을 고름 — 예전엔 센서로 가장 가까운 한 장.
+ *     ③ 뒤쪽 띠 프레임(|각도| ≥ stripBurstFrom)도 연속 프레임을 겹치고 머리 조각을 둠 — ②에서 띠 프레임이 뽑혀도 잡음 제거·조각이 있게.
+ *     끄기: 고르기 SHOT360.nearN=1(가장 가까운 장) · 얼굴 장 겹치기 SHOT360.faceBurst=false · 띠 겹치기 SHOT360.stripBurst=false
  *   · 좌/우 판정: 폰이 도는 방향(센서)만으로는 "손님의 왼쪽인지"가 기기마다 뒤집힐 수 있어,
  *     촬영 초반 얼굴이 보이는 구간에서 얼굴 각도(기존 얼굴 인식)와 맞춰 자동으로 정합니다. [좌우 바꾸기]로 뒤집을 수 있습니다.
  *   · 세트 저장: 이 기기에 저장(다음에 불러오기) · 파일로 내보내기(.json — 개발 때 그대로 보내 주면 됨) · 가져오기.
@@ -478,7 +485,9 @@ var SHOT360 = (function () {
        끄기 SHOT360.hd=false(조각 없음 = 예전 그대로) · 쌓기만 끄기 SHOT360.hdSr=1 · 진단 콘솔 "[360 촬영] 머리 조각" 줄 · state.shots360.frames[i].hd */
     hiVideo: true, videoW: 3840, videoH: 2160,
     hd: true, hdSide: 0.46, hdUp: 0.25, hdDown: 2.1, hdMaxPx: 1500000, hdJpeg: 0.95,
-    hdSr: 2, hdSrMin: 1.25, hdSrMaxPx: 3000000, hdBlock: 48, hdR1: 3, hdFlat: 1.5, hdRej: 1.6, hdLam: 0.08, hdQueue: 2, hdSliceMs: 10
+    hdSr: 2, hdSrMin: 1.25, hdSrMaxPx: 3000000, hdBlock: 48, hdR1: 3, hdFlat: 1.5, hdRej: 1.6, hdLam: 0.08, hdQueue: 2, hdSliceMs: 10,
+    /* (2026-11-29) 위 머리말 ①②③ */
+    nearN: 5, nearStackBonus: 0.15, nearAnglePen: 0.3, faceBurst: true, stripBurst: true, stripBurstFrom: 70
   }, W.SHOT360 || {});
   if (!Q.on) return;
 
@@ -602,6 +611,28 @@ var SHOT360 = (function () {
     if (best) { console.log(TAG + ' ' + target + '° 칸 — 후보 ' + cand.length + '장 중 얼굴 ' + best._fy.yaw.toFixed(0) + '°인 장(센서 ' + Math.round(wrap(best.deg - zero)) + '°)'); return best; }
     return nearest(frames, want, maxOff);
   }
+  /* (2026-11-29) 뒤·±90°·±135° — 센서 각도로 목표 근처 nearN장을 모아 가장 적당한 한 장 (머리말 ②) */
+  function pickNear(frames, want, tol, label) {
+    var cand = frames.filter(function (f) { return f && !f.front && !f.sideAnchor && Math.abs(wrap(f.deg - want)) <= tol; })
+      .sort(function (a, b) { return Math.abs(wrap(a.deg - want)) - Math.abs(wrap(b.deg - want)); });
+    var ref = Q._refCam;
+    if (Q.sameCam !== false && ref && ref.w) {
+      var same = cand.filter(function (f) { return f.w === ref.w && f.h === ref.h && (f.zoom == null || ref.zoom == null || Math.abs(f.zoom - ref.zoom) < 1e-3); });
+      if (same.length) cand = same;
+    }
+    cand = cand.slice(0, Math.max(1, Q.nearN | 0));
+    if (!cand.length) return null;
+    var mx = 0; cand.forEach(function (f) { if ((f.sharp || 0) > mx) mx = f.sharp || 0; });
+    var best = null, bs = -1e9, why = [];
+    cand.forEach(function (f) {
+      var off = Math.abs(wrap(f.deg - want)), st = f.burst > 1 ? f.burst : 1;
+      var sc = (mx > 0 ? (f.sharp || 0) / mx : 0) + (st > 1 ? Q.nearStackBonus : 0) - Q.nearAnglePen * off / Math.max(1, tol);
+      why.push(Math.round(wrap(f.deg - want)) + '°/선명 ' + (mx > 0 ? Math.round(100 * (f.sharp || 0) / mx) : 0) + '%' + (st > 1 ? '/겹침 ' + st : '') + (f.strip ? '/띠' : ''));
+      if (sc > bs) { bs = sc; best = f; }
+    });
+    console.log(TAG + ' ' + label + ' 칸 — 근처 ' + cand.length + '장(' + why.join(' · ') + ') 중 ' + Math.round(wrap(best.deg - want)) + '° 장' + (best.burst > 1 ? '(' + best.burst + '장 겹침)' : '(한 장)') + ' (끄기 SHOT360.nearN=1)');
+    return best;
+  }
   function pickFrames(set) {
     Q._refCam = null;
     var fr0 = set.frames.filter(function (f) { return f && f.front; })[0];
@@ -609,7 +640,7 @@ var SHOT360 = (function () {
       Q._refCam = fr0.w ? { w: fr0.w, h: fr0.h, zoom: fr0.zoom } : null;
       var yw = typeof fr0.faceYaw === 'number' ? fr0.faceYaw : 0, z0 = wrap(fr0.deg - yw), rest0 = set.frames.filter(function (f) { return f !== fr0; });
       try { if (!fr0._fy) Object.defineProperty(fr0, '_fy', { value: { yaw: yw, ecN: 0 }, writable: true, configurable: true, enumerable: false }); } catch (e) {}
-      return { front: fr0, left: byFace(rest0, z0, Q.sideDeg, 20), right: byFace(rest0, z0, -Q.sideDeg, 20), back: byFace(rest0, z0, 180, 35), zero: z0, by: 'capture' };
+      return { front: fr0, left: byFace(rest0, z0, Q.sideDeg, 20), right: byFace(rest0, z0, -Q.sideDeg, 20), back: pickNear(rest0, wrap(z0 + 180), 35, '180°'), zero: z0, by: 'capture' };
     }
     var faces = set.frames.filter(function (f) { return f && f._fy && typeof f._fy.yaw === 'number'; }), front = null;
     faces.forEach(function (f) {
@@ -624,7 +655,7 @@ var SHOT360 = (function () {
     }
     Q._refCam = front.w ? { w: front.w, h: front.h, zoom: front.zoom } : null;
     var zero = wrap(front.deg - front._fy.yaw), rest = set.frames.filter(function (f) { return f !== front; });
-    return { front: front, left: byFace(rest, zero, Q.sideDeg, 20), right: byFace(rest, zero, -Q.sideDeg, 20), back: byFace(rest, zero, 180, 35), zero: zero, by: 'face' };
+    return { front: front, left: byFace(rest, zero, Q.sideDeg, 20), right: byFace(rest, zero, -Q.sideDeg, 20), back: pickNear(rest, wrap(zero + 180), 35, '180°'), zero: zero, by: 'face' };
   }
   Q._pickFrames = pickFrames;
   function applySetCore(set) {
@@ -637,10 +668,10 @@ var SHOT360 = (function () {
       [0, Q.sideDeg, -Q.sideDeg, 90, -90, 135, -135, 180].forEach(function (td) {
         set.frames.filter(function (f) { return f && (f.front || Math.abs(wrap(f.deg - td)) <= 25); })
           .sort(function (a, b) { return (b.front ? 1 : 0) - (a.front ? 1 : 0) || Math.abs(wrap(a.deg - td)) - Math.abs(wrap(b.deg - td)); })
-          .slice(0, 3).forEach(function (f) { if (keepL.indexOf(f) < 0) keepL.push(f); });
+          .slice(0, Math.abs(td) >= 90 ? Math.max(3, Q.nearN | 0) : 3).forEach(function (f) { if (keepL.indexOf(f) < 0) keepL.push(f); });   // (11-29) 뒤쪽 5칸은 nearN장(머리말 ②)
       });
       set.frames = set.frames.filter(function (f) { return keepL.indexOf(f) >= 0; });
-      console.log(TAG + ' 0°↔360° 세트 — ' + n0 + '장 중 쓸 각도 근처 ' + set.frames.length + '장만 얼굴 확인');
+      console.log(TAG + ' 0°↔360° 세트 — ' + n0 + '장 중 쓸 각도 근처 ' + set.frames.length + '장만 남김(정면·±45° 3장씩 · 뒤쪽 5칸 ' + Math.max(3, Q.nearN | 0) + '장씩)');
     } catch (e) {}
     return scanFaces(set).then(function () { return applySetPicked(set); });
   }
@@ -699,7 +730,7 @@ var SHOT360 = (function () {
     if (!Q._time6Done && Q.keep8 !== false) try {                                       // (2026-11-01) 8장으로 — 기준 4장 + 진짜 0° 기준 ±90° · ±135°
       var base4 = [pick.front, pick.left, pick.right, pick.back], keep = base4.slice(), n0 = set.frames.length, kept = [];
       (Q.keepDeg || []).forEach(function (kd) {
-        var rest = set.frames.filter(function (f) { return keep.indexOf(f) < 0; }), f = nearest(rest, wrap(pick.zero + kd), Q.keepTol);
+        var rest = set.frames.filter(function (f) { return keep.indexOf(f) < 0; }), f = pickNear(rest, wrap(pick.zero + kd), Q.keepTol, kd + '°');
         if (f) { keep.push(f); kept.push(kd + '°→' + Math.round(wrap(f.deg - pick.zero)) + '°'); } else kept.push(kd + '°→없음');
       });
       if (keep.length < n0) {
@@ -781,7 +812,8 @@ var SHOT360 = (function () {
       var key = Math.round(hAcc / 360) + (cur > 0 ? '+' : '-'), score = Math.abs(Math.abs(p.yawDeg) - Q.sideDeg) + 0.5 * Math.abs(p.pitchDeg || 0), sb = sides[key];
       if (sb && score >= sb.score - 1) return;
       sides[key] = { key: key, raw: cur, yaw: p.yawDeg, pitch: p.pitchDeg || 0, score: score, url: c.toDataURL('image/jpeg', Q.jpeg), sharp: Math.round(sharpness()), time: Date.now(), w: c.width, h: c.height, zoom: Q.cam.zoom, hA: hAcc, gA: gAcc };
-      if (hc) sides[key].hd = hdEncode(hc, hr, sides[key], 1, 1);
+      if (faceBurstStart('±45°' + key, sides[key], c, hc, hr)) hc = null;              // (11-29) 얼굴로 고른 장도 겹쳐서 잡음 제거(머리말 ①)
+      else if (hc) sides[key].hd = hdEncode(hc, hr, sides[key], 1, 1);
     } catch (e) {}
     finally { if (hc) { hc.width = 0; hc.height = 0; } }
   }
@@ -888,6 +920,13 @@ var SHOT360 = (function () {
     return true;
   }
   function copyCanvas(c) { var d = document.createElement('canvas'); d.width = c.width; d.height = c.height; d.getContext('2d').drawImage(c, 0, 0); return d; }
+  /* (2026-11-29) 칸(got) 밖의 장(얼굴로 고른 정면·±45° · 뒤쪽 띠)도 연속 프레임 겹치기 — 결과는 그 장(entry)에 바로 씀(own) */
+  function ownBurstStart(label, entry, c, hc, hr) {
+    if (!Q.burst || !(Q.burstN > 1) || bst || !c) return false;
+    bst = { t: label, entry: entry, own: true, frames: [copyCanvas(c)], sharp: [entry.sharp || 0], hdF: hc ? [hc] : null, hdRect: hr };
+    return true;
+  }
+  function faceBurstStart(label, entry, c, hc, hr) { return Q.faceBurst !== false && ownBurstStart(label, entry, c, hc, hr); }
   function burstStep() {            // tick마다 한 프레임 — 다 모이면 뒤에서 평균
     if (!bst) return;
     if (bst.frames.length < Q.burstN) { var c = grabFrame(); if (c) { bst.frames.push(copyCanvas(c)); bst.sharp.push(sharpness()); if (bst.hdF) { var hc = null; try { hc = grabHd(bst.hdRect); } catch (e) {} bst.hdF.push(hc); } } return; }
@@ -987,7 +1026,7 @@ var SHOT360 = (function () {
       for (i = 0; i < W0 * H0; i++) if (cnt[i]) { O[i * 4] = acc[i * 3] / cnt[i]; O[i * 4 + 1] = acc[i * 3 + 1] / cnt[i]; O[i * 4 + 2] = acc[i * 3 + 2] / cnt[i]; }
       ctx0.putImageData(out, 0, 0);
       var url = F[0].toDataURL('image/jpeg', Q.jpeg);
-      if (got[b.t] === b.entry) { b.entry.url = url; b.entry.burst = use.length; if (nz) b.entry.noise = nz; }
+      if (b.own || got[b.t] === b.entry) { b.entry.url = url; b.entry.burst = use.length; if (nz) b.entry.noise = nz; }
       burstLog.push(b.t + '° ' + use.length + '/' + n + '장(이동 ' + use.map(function (fi) { return Math.round(Math.hypot(sh[fi].dx, sh[fi].dy)); }).join('·') + 'px · ' + (Date.now() - t0) + 'ms' +
         (nz ? ' · 잡음 한 장 σ ' + nz.sig + ' → 평균 ' + nz.sigMean + ' · 움직임 칸 ' + nz.motionPct + '%' : '') + ')');
     } catch (e) { burstLog.push(b.t + '° 실패 ' + (e && e.message)); }
@@ -1225,7 +1264,8 @@ var SHOT360 = (function () {
       if (fb && score >= fb.score - 1) return;                          // 1° 넘게 나아질 때만 바꿈
       var url = c.toDataURL('image/jpeg', Q.jpeg);
       fronts[lap] = { lap: lap, raw: cur, yaw: p.yawDeg, pitch: p.pitchDeg || 0, score: score, url: url, sharp: Math.round(sharpness()), time: Date.now(), w: c.width, h: c.height, zoom: Q.cam.zoom, hA: hAcc, gA: gAcc };
-      if (hc) fronts[lap].hd = hdEncode(hc, hr, fronts[lap], 1, 1);
+      if (faceBurstStart('정면' + lap, fronts[lap], c, hc, hr)) hc = null;               // (11-29) 머리말 ①
+      else if (hc) fronts[lap].hd = hdEncode(hc, hr, fronts[lap], 1, 1);
       if (!frontBest || score < frontBest.score) frontBest = fronts[lap];
     } catch (e) {}
     finally { if (hc) { hc.width = 0; hc.height = 0; } }
@@ -1250,7 +1290,14 @@ var SHOT360 = (function () {
         if (!rLog.length || t - rLog[rLog.length - 1].t > 50) rLog.push({ t: t, h: hAcc, g: gAcc });
         if (Q.loop && Q.stripDeg > 0 && !bst && (stripLastH == null || Math.abs(hAcc - stripLastH) >= Q.stripDeg)) {   // 띠 프레임 — 돈 양마다
           var cS = grabFrame();
-          if (cS) try { strip.push({ raw: cur, url: cS.toDataURL('image/jpeg', Q.jpeg), sharp: sharpness(), time: Date.now(), w: cS.width, h: cS.height, zoom: Q.cam.zoom, hA: hAcc, gA: gAcc, strip: true }); stripLastH = hAcc; } catch (e) {}
+          if (cS) try {
+            var so = { raw: cur, url: cS.toDataURL('image/jpeg', Q.jpeg), sharp: sharpness(), time: Date.now(), w: cS.width, h: cS.height, zoom: Q.cam.zoom, hA: hAcc, gA: gAcc, strip: true };
+            strip.push(so); stripLastH = hAcc;
+            if (Q.stripBurst !== false && Math.abs(cur) >= Q.stripBurstFrom) {             // (11-29) 뒤쪽 띠: 겹치기 + 머리 조각(머리말 ③)
+              var sr0 = null, sc0 = null; try { if (Q.hd !== false) { sr0 = hdRect(); if (sr0) sc0 = grabHd(sr0); } } catch (e2) { sc0 = null; }
+              if (!ownBurstStart('띠' + Math.round(cur), so, cS, sc0, sr0) && sc0) { try { so.hd = hdEncode(sc0, sr0, so, 1, 1); } catch (e3) {} sc0.width = 0; sc0.height = 0; }
+            }
+          } catch (e) {}
         }
         if (lastDeg != null && t > lastT) speed = speed * 0.7 + 0.3 * Math.abs(wrap(cur - lastDeg)) / ((t - lastT) / 1000);
         lastDeg = cur; lastT = t;
@@ -1308,7 +1355,7 @@ var SHOT360 = (function () {
       var F0 = fronts[0], F1 = fronts[1] || fronts[-1];
       if (Q.loop && F0 && F1) {
         var kG = gyroGain(), R = function (o) { return kG ? o.gA * kG : o.hA; };
-        strip.forEach(function (f) { frames.push({ deg: wrap(s * f.raw), url: f.url, sharp: Math.round(f.sharp), time: f.time, w: f.w, h: f.h, zoom: f.zoom, _hA: f.hA, _gA: f.gA, strip: true }); });
+        strip.forEach(function (f) { var o2 = { deg: wrap(s * f.raw), url: f.url, sharp: Math.round(f.sharp), time: f.time, w: f.w, h: f.h, zoom: f.zoom, _hA: f.hA, _gA: f.gA, strip: true }; if (f.noise) o2.noise = f.noise; if (f.burst) o2.burst = f.burst; frames.push(o2); });
         var P1 = s * (R(F1) - R(F0)), dir = P1 >= 0 ? 1 : -1, A0 = F0.yaw, A1 = F1.yaw + 360 * dir, scale = (A1 - A0) / P1;
         if (Math.abs(P1) > 200 && scale >= Q.loopScaleMin && scale <= Q.loopScaleMax) {
           /* (11-16 loop2) 기준점 = 출발 정면 · 얼굴로 잰 ±45° 장들 · 돌아온 정면. x = 센서 진행(s·(R−R0)) · y = 얼굴 각도(풀어 쓴 값) */
@@ -1328,11 +1375,11 @@ var SHOT360 = (function () {
             var i = 1; while (i < anc.length - 1 && (x - anc[i].x) * dir > 0) i++;
             var a = anc[i - 1], b = anc[i], d = b.x - a.x; return d ? a.y + (b.y - a.y) * (x - a.x) / d : a.y;
           };
-          sideFrames.forEach(function (o) { frames.push({ deg: 0, url: o.url, sharp: o.sharp, time: o.time, w: o.w, h: o.h, zoom: o.zoom, _hA: o.hA, _gA: o.gA, faceYaw: +o.yaw.toFixed(1), sideAnchor: o.key }); });
+          sideFrames.forEach(function (o) { var o3 = { deg: 0, url: o.url, sharp: o.sharp, time: o.time, w: o.w, h: o.h, zoom: o.zoom, _hA: o.hA, _gA: o.gA, faceYaw: +o.yaw.toFixed(1), sideAnchor: o.key }; if (o.noise) o3.noise = o.noise; if (o.burst) o3.burst = o.burst; frames.push(o3); });
           frames.forEach(function (f) { f.deg = wrap(mapX(X({ hA: f._hA, gA: f._gA }))); });
           var FB = F0.score <= F1.score ? F0 : F1, fdeg = wrap(mapX(X(FB)));            // = 그 정면의 얼굴 yaw
           frames = frames.filter(function (f) { return Math.abs(wrap(f.deg - fdeg)) >= Q.stepDeg / 2; });
-          frames.push({ deg: fdeg, url: FB.url, sharp: FB.sharp, time: FB.time, w: FB.w, h: FB.h, zoom: FB.zoom, front: true, faceYaw: +FB.yaw.toFixed(1), facePitch: +FB.pitch.toFixed(1) });
+          frames.push({ deg: fdeg, url: FB.url, sharp: FB.sharp, time: FB.time, w: FB.w, h: FB.h, zoom: FB.zoom, front: true, faceYaw: +FB.yaw.toFixed(1), facePitch: +FB.pitch.toFixed(1), noise: FB.noise || undefined, burst: FB.burst || undefined });
           /* 속도 진단: 띠 구간별 °/s */
           var sp = []; strip.forEach(function (f, i) { if (i) { var dt = (f.time - strip[i - 1].time) / 1000; if (dt > 0) sp.push(Math.abs(R(f) - R(strip[i - 1])) / dt); } });
           sp.sort(function (a, b) { return a - b; });
@@ -1354,13 +1401,13 @@ var SHOT360 = (function () {
       frames.forEach(function (f) { f.deg = wrap(f.deg - zero); });
       var fd = wrap(s * frontBest.raw - zero);                       // = 얼굴 yaw
       frames = frames.filter(function (f) { return Math.abs(wrap(f.deg - fd)) >= Q.stepDeg / 2; });   // 정면 칸에 있던 장은 뺌(정면 장으로 바꿈)
-      frames.push({ deg: fd, url: frontBest.url, sharp: frontBest.sharp, time: frontBest.time, w: frontBest.w, h: frontBest.h, zoom: frontBest.zoom, front: true, faceYaw: +frontBest.yaw.toFixed(1), facePitch: +frontBest.pitch.toFixed(1) });
+      frames.push({ deg: fd, url: frontBest.url, sharp: frontBest.sharp, time: frontBest.time, w: frontBest.w, h: frontBest.h, zoom: frontBest.zoom, front: true, faceYaw: +frontBest.yaw.toFixed(1), facePitch: +frontBest.pitch.toFixed(1), noise: frontBest.noise || undefined, burst: frontBest.burst || undefined });
       fz = { zero: zero, yaw: frontBest.yaw, seen: seekN };
     }
     frames.sort(function (a, b) { return a.deg - b.deg; });
     var hdN = 0, hdSr = 0;
     try {                                                                      // (2026-11-16 hd) 머리 조각을 프레임에 붙임(같은 칸 사진 url)
-      var hm = []; [got, sides, fronts].forEach(function (o) { Object.keys(o).forEach(function (k2) { var e2 = o[k2]; if (e2 && e2.hd && e2.url) hm.push(e2); }); });
+      var hm = []; [got, sides, fronts, strip].forEach(function (o) { Object.keys(o).forEach(function (k2) { var e2 = o[k2]; if (e2 && e2.hd && e2.url) hm.push(e2); }); });
       frames.forEach(function (f) { for (var hi = 0; hi < hm.length; hi++) if (hm[hi].url === f.url) { f.hd = hm[hi].hd; hdN++; if (f.hd.n > 1) hdSr++; break; } });
       if (Q.hd !== false) console.log(TAG + ' 머리 조각 ' + hdN + '/' + frames.length + '장(여러 장 쌓음 ' + hdSr + ') · 영상 ' + (vid ? vid.videoWidth + '×' + vid.videoHeight : '-') + (hm[0] ? ' · 조각 ' + hm[0].hd.pw + '×' + hm[0].hd.ph + '(영상의 ×' + hm[0].hd.k + ')' : '') + ' · 카메라 배율 ' + (Q.cam.zoom || '-') + (hdLim().low ? ' · 저사양 한도' : ''));
     } catch (e) {}
@@ -1368,7 +1415,7 @@ var SHOT360 = (function () {
       var nzF = frames.filter(function (f) { return f.noise; }), nzS = nzF.map(function (f) { return f.noise.sig; }).sort(function (a, b) { return a - b; });
       var noNz = frames.filter(function (f) { return !f.noise && (f.front || f.sideAnchor); }).map(function (f) { return f.front ? '정면' : '±45°(' + f.sideAnchor + ')'; });
       if (Q.noise !== false) console.log(TAG + ' 잡음 지도 ' + nzF.length + '/' + frames.length + '장' + (nzS.length ? ' · 한 장 σ 중앙 ' + nzS[nzS.length >> 1] + '(범위 ' + nzS[0] + '~' + nzS[nzS.length - 1] + ')' : '') +
-        (noNz.length ? ' · ⚠ 얼굴로 고른 ' + noNz.join('·') + ' 장은 연속 프레임이 없어 평균·잡음 지도 없음' : '') + ' (끄기 SHOT360.noise=false)');
+        (noNz.length ? ' · ⚠ 얼굴로 고른 ' + noNz.join('·') + ' 장은 겹치기가 안 끝나 평균·잡음 지도 없음(SHOT360.faceBurst)' : '') + ' (끄기 SHOT360.noise=false)');
     } catch (e) {}
     var set = { version: 1, at: Date.now(), cam: { vw: vid ? vid.videoWidth : 0, vh: vid ? vid.videoHeight : 0, zoom: Q.cam.zoom || null, widest: Q.widest === true, hd: hdN, hdStacked: hdSr }, stepDeg: Q.stepDeg, sign: s, signAuto: !Q.sign && !userFlip && signN >= 2, sensor: sensorOk, frames: frames, frontSeek: fz, loop: loop };
     if (loop) console.log(TAG + ' 0°↔360° 맞춤(' + (loop.src === 'gyro' ? '자이로 회전량' : '방위 누적') + ') — 출발 정면 yaw ' + loop.yaw0 + '° · 돌아온 정면 yaw ' + loop.yaw1 + '° · 센서 ' + loop.sensorDeg + '° / 진짜 ' + loop.trueDeg + '° → 표류 ' + loop.drift + '°를 돈 양 비례로 나눔(×' + loop.scale + ') · ' + loop.sec + '초' +
