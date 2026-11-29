@@ -32,7 +32,9 @@ const YAW_FUSE = {
   on: true,
   pnpTrust: 30, minDeg: 12, maxDeg: 95, warnDeg: 12, face2DTol: 6,
   eyeDz: 0.25,          // 눈 바깥 끝 − 안쪽 깊이(뒤) ÷ 눈→입 세로 · 표준(≈1.2cm / 4.8cm)
-  ev: { faceMissing: 70, farEyeHidden: 40, noseEdgeLo: 78, noseEdgeR: 0.25, farShownHi: 70, farShownR: 0.8 },
+  rule: 'max',          // (c) 얼굴 기반 표(pnp·face2D·pose)는 틀릴 때 늘 작게 읽음 → 최댓값 · 'median'이면 예전
+  poseGapMax: 12,       // 코·귀 yaw가 이보다 갈리면 pose는 후보에서 뺌
+  ev: { faceMissing: 75, farEyeHidden: 40, noseEdgeLo: 78, noseEdgeR: 0.25, farShownHi: 70, farShownR: 0.8 },
   pose: {}, last: {}, records: {}, _k: {}
 };
 (function(){
@@ -115,7 +117,7 @@ const YAW_FUSE = {
       if(poseM && Math.sign(poseM.deg) === sg){
         const a = Math.abs(poseM.deg);
         let w = rangeW(a, 30, 85, 25) * Math.max(0.2, Math.min(1, poseM.vis || 0));
-        if(poseM.yEar != null){ const gp = Math.abs(poseM.yEar - poseM.yNose); w *= gp <= 6 ? 1 : gp <= 12 ? 0.5 : 0.25; } else w *= 0.5;
+        if(poseM.yEar != null){ const gp = Math.abs(poseM.yEar - poseM.yNose); w *= gp <= 6 ? 1 : gp <= YAW_FUSE.poseGapMax ? 0.5 : 0; } else w *= 0.5;
         V.push({ src: 'pose', deg: a, w, note: '코 ' + poseM.yNose.toFixed(1) + (poseM.yEar != null ? ' · 귀 ' + poseM.yEar.toFixed(1) : '') });
       }
     }catch(e){}
@@ -131,8 +133,10 @@ const YAW_FUSE = {
               const sdF = sd.nearIsL ? gf.eL : gf.eR, R0 = Math.abs(sdF[2].x - sdF[0].x) / gf.V;
               const r = Math.abs(sd.near[2].x - sd.near[0].x) / g.V, Dz = YAW_FUSE.eyeDz;
               let best = 0, be = 1e9; for(let t = 0; t <= 100; t += 0.5){ const e = Math.abs(R0 * Math.cos(R(t)) + Dz * Math.sin(R(t)) - r); if(e < be){ be = e; best = t; } }
+              const faceGone = !(state.landmarks && state.landmarks[angle] && typeof state.landmarks[angle].poseYawDeg === 'number');
               if(R0 > 0.05){
-                const w = rangeW(best, 50, 95, 25) * 0.8 * (be < 0.05 ? 1 : 0.5);
+                /* (c) 얼굴이 보이는 사진에서는 크게 부풀려 읽음(실측: 57°→92 · 48°→81) — 얼굴 감지 실패 때만 표 */
+                const w = faceGone ? rangeW(best, 50, 95, 25) * 0.8 * (be < 0.05 ? 1 : 0.5) : 0;
                 V.push({ src: 'near', deg: best, w, note: '눈폭 ' + r.toFixed(2) + ' (정면 ' + R0.toFixed(2) + ')' });
               }
             }
@@ -144,7 +148,8 @@ const YAW_FUSE = {
             const gf = geo(rf), h = g.shY - g.eyeY, hf = gf.shY - gf.eyeY;
             if(h > 2 && hf > 2){
               const S = Math.abs(g.sL.x - g.sR.x) / h, S0 = Math.abs(gf.sL.x - gf.sR.x) / hf;
-              if(S0 > 0.2){ const a = D(Math.acos(Math.min(1, S / S0))); V.push({ src: 'shoulder', deg: a, w: rangeW(a, 30, 90, 20) * 0.6, note: '폭비 ' + (S / S0).toFixed(2) }); }
+              /* (c) 기록만 — 고개만 돌리고 몸은 정면인 사진(남자 세트 0°·13° vs 실제 ~43°)에서 못 씀 */
+              if(S0 > 0.2){ const a = D(Math.acos(Math.min(1, S / S0))); V.push({ src: 'shoulder', deg: a, w: 0, note: '폭비 ' + (S / S0).toFixed(2) + ' · 기록만' }); }
             }
           }
         }catch(e){}
@@ -165,7 +170,8 @@ const YAW_FUSE = {
                 gap = n;
               }
               const rr = gap / Vm;
-              if(hair < 0.3 * gap && rr < YAW_FUSE.ev.noseEdgeR) E.push({ ev: 'noseAtEdge', lo: YAW_FUSE.ev.noseEdgeLo, w: 0.6, note: '거리/자 ' + rr.toFixed(2) });
+              /* (c) 코 끝 윤곽은 기록만 — 45~57° 사진에서도 0.05~0.25가 나와 세 장을 78°로 밀어 올렸음(문턱 미조정) */
+              if(hair < 0.3 * gap && rr < YAW_FUSE.ev.noseEdgeR) E.push({ ev: 'noseAtEdge', note: '거리/자 ' + rr.toFixed(2) + ' · 기록만' });
               else if(hair === 0 && rr > YAW_FUSE.ev.farShownR) E.push({ ev: 'farSideShown', hi: YAW_FUSE.ev.farShownHi, w: 0.5, note: '거리/자 ' + rr.toFixed(2) });
               else E.push({ ev: 'noseGap', note: '거리/자 ' + rr.toFixed(2) + (hair ? ' · 머리 ' + hair + 'px(보류)' : '') });
             }
@@ -192,6 +198,10 @@ const YAW_FUSE = {
     E.forEach(e => { if(e.lo != null && (e.w || 0) >= 0.5) lo = Math.max(lo, e.lo); if(e.hi != null && (e.w || 0) >= 0.5) hi = Math.min(hi, e.hi); });
     const conflict = lo > hi; if(conflict){ const m = (lo + hi) / 2; lo = hi = m; }
     let med = wMedian(V), a = med;
+    if(YAW_FUSE.rule === 'max'){
+      const C = V.filter(v => v.w >= 0.3);    // 후보: 무게 있는 표(pnp 하한도 후보 — 최댓값이니 같은 뜻)
+      if(C.length) a = Math.max(...C.map(v => v.deg));
+    }
     if(a == null) a = lo > 0 ? lo + 8 : null;        // 표가 없으면 하한 조금 위(사건만으로)
     if(a == null) return null;
     const p = V.find(v => v.src === 'pnp'), lift = !!(p && p.deg > YAW_FUSE.pnpTrust && a < p.deg);
@@ -199,7 +209,7 @@ const YAW_FUSE = {
     const outside = a < lo || a > hi;
     if(a < lo) a = lo; if(a > hi) a = hi;
     a = Math.max(YAW_FUSE.minDeg, Math.min(YAW_FUSE.maxDeg, a));
-    const strong = V.filter(v => v.w >= 0.3 && !(v.src === 'pnp' && v.note === '하한'));
+    const strong = V.filter(v => v.w >= 0.3);
     const spread = strong.length > 1 ? Math.max(...strong.map(v => v.deg)) - Math.min(...strong.map(v => v.deg)) : 0;
     let sensor = null; try{ const cp = typeof getCapturePose === 'function' ? getCapturePose(angle) : null; if(cp) sensor = cp.yawDeg; }catch(e){}
     const r = { deg: sg * a, votes: V, events: E, lo, hi, med, spread, outside, conflict, lift, pnp: pnpDeg, sensor,
@@ -221,7 +231,7 @@ const YAW_FUSE = {
       + ' (끄기 YAW_FUSE.on=false)';
   }
   YAW_FUSE.lines = function(){
-    const L = ['[각도 투표] ' + (YAW_FUSE.on ? '켜짐' : '꺼짐') + ' — 표: pnp(0~' + YAW_FUSE.pnpTrust + '°·넘으면 하한) · face2D(15~65°) · pose 코·귀(30~85°) · near 가까운 눈 폭 단축(50~95°) · shoulder 어깨 폭(30~90°) | 사건(경계): faceMissing ≥' + YAW_FUSE.ev.faceMissing + ' · noseAtEdge ≥' + YAW_FUSE.ev.noseEdgeLo + ' · farSideShown ≤' + YAW_FUSE.ev.farShownHi];
+    const L = ['[각도 투표] ' + (YAW_FUSE.on ? '켜짐' : '꺼짐') + ' — 규칙 ' + YAW_FUSE.rule + '(얼굴 기반 표는 늘 작게 읽어 최댓값) · 표: pnp · face2D(눈·입 맞을 때) · pose(코·귀 ' + YAW_FUSE.poseGapMax + '° 안) · near(얼굴 감지 실패 때만) | 사건: faceMissing ≥' + YAW_FUSE.ev.faceMissing + ' · farSideShown ≤' + YAW_FUSE.ev.farShownHi + ' | 기록만: shoulder · noseAtEdge'];
     ['left', 'right'].forEach(a => { const r = YAW_FUSE.last[a]; L.push('  ' + (r ? lineOf(a, r).replace('[각도 투표] ', '') : a + ' 아직 안 잼')); });
     L.push('  포즈 2D: ' + ['front', 'left', 'right'].map(a => a + (poseRec(a) ? ' ✓' + (YAW_FUSE.pose[a].toZ ? '' : '(마스크 좌표 없음)') : ' 없음')).join(' · ') + ' — 기록 YAW_FUSE.records (실제 촬영 센서각과 대조해 문턱·eyeDz 맞추기)');
     return L;
@@ -272,5 +282,5 @@ const YAW_FUSE = {
       window.posePanelLines = function(){ const o = pl(); try{ YAW_FUSE.lines().forEach(l => o.push(l)); }catch(e){} return o; };
     }
   }catch(e){}
-  try{ console.log('[각도 투표] 설치(b) — 표 5종(pnp·얼굴2D·포즈·가까운 눈 단축·어깨) + 사건 3종(얼굴 감지 실패·코 끝 윤곽·반대쪽 얼굴 보임) · 리프트·두상·viewCal 한 값 · 끄기 YAW_FUSE.on=false'); }catch(e){}
+  try{ console.log('[각도 투표] 설치(c) — 얼굴 기반 표(pnp·얼굴2D·포즈) 최댓값 · 얼굴 감지 실패면 ≥75°와 가까운 눈 단축 · 어깨·코 끝 윤곽은 기록만 · 리프트·두상·viewCal 한 값 · 끄기 YAW_FUSE.on=false'); }catch(e){}
 })();
