@@ -223,3 +223,130 @@ var LIFT_ALIGN = (function () {
   console.log(TAG + ' 설치 — 새 lift0 뒤 첫 전체 계산에서 뿌리 ICP로 회전·이동·배율만 맞춤 · LIFT_ALIGN.lines() / refit() / on=false');
   return A;
 })();
+
+/* ─────────────────────────────────────────────────────────────────
+   REGROW_FIX — 다시 기른 가닥 중 사진과 어긋난 구간만 lift0 좌표로 되돌림 (2026-11-29)
+   ─────────────────────────────────────────────────────────────────
+   언제: 17b REGROW.build 끝(G.model = model 직후 · 실루엣 길이(42)·눕히기 <b>전</b>)에 한 번.
+         17b가 이미 부르는 STAGE_TAG.audit('regrow', model.strands) 고리를 씀. 다른 이름('final' 등 매 프레임)은 바로 돌려보냄.
+   짝:   다시 기른 가닥 ↔ lift0 가닥 = 뿌리끼리 최근접(ROOT_CM 안). 짝 없으면 그 가닥은 그대로.
+   비교: 같은 호길이(뿌리에서 잰 길이)의 lift0 점 T와 다시 기른 점 P를 사진 카메라마다 되쏴서
+         "P는 머리 마스크 밖인데 T는 안"인 사진이 그 반대보다 많으면 = 다시 기르기에서 바뀐 자리 → T로 당김.
+         (뒷머리를 앞 사진에 쏘면 둘 다 얼굴 위라 둘 다 밖 → 안 건드림. 가려짐을 몰라도 서로 비교라 안전)
+   지키는 것:
+     · 뿌리점(0번)은 안 옮김 · lift0보다 긴 구간(끝)은 안 건드림 — 끝 길이는 42 SIL_LEN 담당
+     · 한 점에서 MAX_PULL_CM 넘게 떨어지면 짝이 틀린 것으로 보고 안 당김
+     · 첫 보정점 앞 FEATHER점은 점점 세게 · 보정점 사이는 보간 · 마지막 보정점 뒤(끝까지)는 같은 만큼 평행이동 → 꺾임 없음
+     · 사진 마스크 F1(52 채점)이 MIN_GAIN 이상 안 오르면 전부 되돌림
+   이 단계는 스타일 적용 <b>전</b> 기준 머리만 고침 → 컷·컬·스타일은 그 위에 그대로 걸림.
+   콘솔: REGROW_FIX.on=false · REGROW_FIX.lines()
+*/
+var REGROW_FIX = (function () {
+  'use strict';
+  var TAG = '[다시 기르기 사진 보정]';
+  var F = { on: true, ROOT_CM: 1.0, MAX_PULL_CM: 4, MIN_MOVE_CM: 0.2, FEATHER: 3, MIN_GAIN: 0.0005, last: null };
+
+  function ptsOf(st) { return (st && (st.pts || st.points)) || (Array.isArray(st) ? st : null); }
+  function cmPer() { var cm = null; try { cm = modelCmPerUnit(); } catch (e) {} return cm > 0 ? cm : 16.36; }
+  function cumArc(P) { var c = new Float64Array(P.length); for (var i = 1; i < P.length; i++) c[i] = c[i - 1] + Math.hypot(P[i].x - P[i - 1].x, P[i].y - P[i - 1].y, P[i].z - P[i - 1].z); return c; }
+  function atArc(P, c, s) {
+    var lo = 0, hi = c.length - 1; if (s <= 0) return P[0]; if (s >= c[hi]) return null;
+    while (hi - lo > 1) { var m = (lo + hi) >> 1; if (c[m] <= s) lo = m; else hi = m; }
+    var t = (s - c[lo]) / Math.max(1e-12, c[hi] - c[lo]), a = P[lo], b = P[hi];
+    return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t };
+  }
+  /* 1 = 마스크 안 · 0 = 밖 · -1 = 사진 밖 (투영식은 52 scoreOne과 같음) */
+  function inMask(C, ref, q) {
+    var R = C.R, wy = q.y - ref.CY;
+    var lx = R[0] * q.x + R[1] * wy + R[2] * q.z, ly = R[3] * q.x + R[4] * wy + R[5] * q.z;
+    var ix = lx / C.s + C.cx, iy = C.crownY + (ref.yTop - (ly + ref.CY)) / C.sy;
+    if (!(ix >= 0 && iy >= 0 && ix < C.iw && iy < C.ih)) return -1;
+    return C.smp.at(ix, iy) > 0 ? 1 : 0;
+  }
+  function f1(strands, ref) { try { return LIFT_CSV._scoreOne(strands, ref).f1; } catch (e) { return null; } }
+
+  F.fix = function (strands) {
+    var t0 = Date.now(), r = { ok: false, at: t0 };
+    F.last = r;
+    if (!strands || !strands.length) { r.why = '다시 기른 가닥 없음'; return; }
+    var S = LIFT_CSV.snaps, lift = S && S.length ? S[S.length - 1] : null;
+    var ref = LIFT_CSV._refProbe && LIFT_CSV._refProbe();
+    if (!lift || !ref || !ref.probe) { r.why = 'lift0 또는 사진 카메라 없음'; return; }
+    var cams = ref.probe.cams.filter(function (C) { return C && C.iw && C.ih && C.smp && C.R; });
+    if (!cams.length) { r.why = '쓸 사진 없음'; return; }
+    var cm = cmPer(), rootR2 = Math.pow(F.ROOT_CM / cm, 2), maxPull = F.MAX_PULL_CM / cm, minMove = F.MIN_MOVE_CM / cm;
+
+    // lift0 뿌리 격자
+    var h = F.ROOT_CM / cm, grid = new Map(), LS = lift.strands;
+    for (var i = 0; i < LS.length; i++) { var LP = ptsOf(LS[i]); if (!LP || LP.length < 2) continue; var p0 = LP[0], k = Math.floor(p0.x / h) + ',' + Math.floor(p0.y / h) + ',' + Math.floor(p0.z / h); var b = grid.get(k); if (!b) grid.set(k, b = []); b.push(i); }
+    function pair(q) {
+      var ix = Math.floor(q.x / h), iy = Math.floor(q.y / h), iz = Math.floor(q.z / h), best = -1, bd = rootR2;
+      for (var dx = -1; dx <= 1; dx++) for (var dy = -1; dy <= 1; dy++) for (var dz = -1; dz <= 1; dz++) {
+        var bb = grid.get((ix + dx) + ',' + (iy + dy) + ',' + (iz + dz)); if (!bb) continue;
+        for (var j = 0; j < bb.length; j++) { var p = ptsOf(LS[bb[j]])[0], d = (p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y) + (p.z - q.z) * (p.z - q.z); if (d < bd) { bd = d; best = bb[j]; } }
+      }
+      return best;
+    }
+
+    r.f1Before = f1(strands, ref);
+    var undo = [], nPair = 0, nStr = 0, nPt = 0, sumMove = 0, cumCache = new Map();
+    for (var s = 0; s < strands.length; s++) {
+      var P = ptsOf(strands[s]); if (!P || P.length < 3) continue;
+      var li = pair(P[0]); if (li < 0) continue; nPair++;
+      var L = ptsOf(LS[li]), cL = cumCache.get(li); if (!cL) { cL = cumArc(L); cumCache.set(li, cL); }
+      var cP = cumArc(P), n = P.length, w = new Float32Array(n), any = false;
+      for (var j = 1; j < n; j++) {
+        var T = atArc(L, cL, cP[j]); if (!T) break;                      // lift0보다 긴 구간 = 끝 → 안 건드림
+        var d = Math.hypot(P[j].x - T.x, P[j].y - T.y, P[j].z - T.z);
+        if (d < minMove || d > maxPull) continue;
+        var offP = 0, offT = 0;
+        for (var c = 0; c < cams.length; c++) { var a = inMask(cams[c], ref, P[j]), bT = inMask(cams[c], ref, T); if (a === 0 && bT === 1) offP++; else if (bT === 0 && a === 1) offT++; }
+        if (offP > offT) { w[j] = 1; any = true; }
+      }
+      if (!any) continue;
+      /* 이동량 D를 가닥 따라 이어지게: 첫 보정점 앞 FEATHER점은 각자 lift0 자리로 0→1 세기로 당기고 · 보정점 사이는 직선 보간 ·
+         마지막 보정점 뒤(끝 포함)는 마지막 D를 그대로 들고 감 → 꼬리 모양(컷·컬)은 그대로 평행이동, 꺾임 없음 */
+      var D = new Array(n), first = -1, last = -1;
+      for (j = 1; j < n; j++) if (w[j]) { var Tw = atArc(L, cL, cP[j]); D[j] = { x: Tw.x - P[j].x, y: Tw.y - P[j].y, z: Tw.z - P[j].z }; if (first < 0) first = j; last = j; }
+      var saved = [], FE = F.FEATHER, prev = first;
+      for (j = Math.max(1, first - FE); j < n; j++) {
+        var dv;
+        if (j < first) { var v = 1 - (first - j) / (FE + 1), Tf = atArc(L, cL, cP[j]); dv = Tf ? { x: (Tf.x - P[j].x) * v, y: (Tf.y - P[j].y) * v, z: (Tf.z - P[j].z) * v } : { x: 0, y: 0, z: 0 }; }
+        else if (w[j]) { dv = D[j]; prev = j; }
+        else if (j > last) dv = D[last];
+        else { var nx = j + 1; while (!w[nx]) nx++; var tt = (j - prev) / (nx - prev); dv = { x: D[prev].x + (D[nx].x - D[prev].x) * tt, y: D[prev].y + (D[nx].y - D[prev].y) * tt, z: D[prev].z + (D[nx].z - D[prev].z) * tt }; }
+        saved.push(j, P[j].x, P[j].y, P[j].z);
+        P[j].x += dv.x; P[j].y += dv.y; P[j].z += dv.z; nPt++; sumMove += Math.hypot(dv.x, dv.y, dv.z);
+      }
+      if (saved.length) { undo.push(P, saved); nStr++; }
+    }
+    r.f1After = f1(strands, ref);
+    r.pairs = nPair; r.strands = nStr; r.pts = nPt; r.avgMoveCm = nPt ? sumMove / nPt * cm : 0; r.of = strands.length;
+    var gain = (r.f1Before != null && r.f1After != null) ? r.f1After - r.f1Before : null;
+    if (!nPt) r.why = '사진과 어긋난 구간 없음';
+    else if (gain != null && gain < F.MIN_GAIN) {
+      for (var u = 0; u < undo.length; u += 2) { var PP = undo[u], sv = undo[u + 1]; for (var z = 0; z < sv.length; z += 4) { var pt = PP[sv[z]]; pt.x = sv[z + 1]; pt.y = sv[z + 2]; pt.z = sv[z + 3]; } }
+      r.why = 'F1 안 오름 → 되돌림'; r.reverted = true;
+    } else r.ok = true;
+    r.ms = Date.now() - t0;
+    console.log(TAG + ' ' + F.lines().join(' · '));
+  };
+
+  F.lines = function () {
+    var r = F.last; if (!r) return ['아직 안 함'];
+    var L = [(r.ok ? '✔ 반영' : '✖ 안 함') + (r.why ? ' (' + r.why + ')' : '')];
+    if (r.pairs != null) L.push('짝 ' + r.pairs + '/' + r.of + ' · 고친 가닥 ' + r.strands + ' · 점 ' + r.pts + ' · 평균 ' + r.avgMoveCm.toFixed(2) + 'cm');
+    if (r.f1Before != null) L.push('F1 ' + r.f1Before.toFixed(4) + ' → ' + (r.f1After != null ? r.f1After.toFixed(4) : '–'));
+    if (r.ms != null) L.push(r.ms + 'ms');
+    return L;
+  };
+
+  // 17b 고리: audit('regrow')만 받음 · 나머지('lift0' 'lift' 'final' …)는 바로 돌려보냄(매 프레임 부담 없음)
+  if (typeof STAGE_TAG !== 'undefined') {
+    STAGE_TAG.audit = function (name, strands) {
+      if (name !== 'regrow' || !F.on) return;
+      try { F.fix(strands); } catch (e) { console.warn(TAG + ' 실패 — 그대로 둠', e); }
+    };
+  } else console.warn(TAG + ' STAGE_TAG(52)가 없어 설치 안 함');
+  return F;
+})();
