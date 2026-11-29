@@ -1732,7 +1732,7 @@ var REGROW = (function () {
     woAbstain: false,       // (11-16) 하얗게 날아간 자리는 결 읽기 기권
     xfitJudge: false,       // (11-16) 카메라 맞추기 판정(배율·pitch·roll)
     vchkOn: false,          // (11-16) 사진마다 확인 — 진단만 하지만 느려서 같이 끔
-    aliveVote: 'isect',     // (11-16) 무게 투표 → 이미 교집합으로 되돌려 둔 값. 'vote' = 11-16 무게 투표
+    aliveVote: 'major',     // (2026-11-29) 다수결 — 한 장만 '밖'이라 해도 깎이던 것(교집합) 대신 보는 사진의 과반이 '밖'일 때만 깎음. 'isect' = 교집합 · 'vote' = 무게 투표 · (11-16) 무게 투표 → 이미 교집합으로 되돌려 둔 값. 'vote' = 11-16 무게 투표
     /* ====== 되돌림 끝 ====== */
   }, W.REGROW || {});
   var S = G.stats = null;
@@ -2468,8 +2468,30 @@ var REGROW = (function () {
       if (noW > 0) G._voteSaved = (G._voteSaved || 0) + 1;
       return yesW > 0 ? 1 : null;
     }
+    /* (2026-11-29 major) 다수결 — 사용자: "한장만 영역밖이라고해도 버려지는 부분들 때문에 영역이 많이 깎였어. 투표방식을 다수결로".
+     *   가림 없이 보는 사진마다 1표: 머리면 '안', 머리 영역에서 isectTolCm 넘게 떨어지면 '밖'(여유 안이면 기권).
+     *   밖 > 안 이면 밖(0) · 동점이면 살림 · 아무도 못 보면 null. 되돌리기 REGROW.aliveVote='isect' */
+    function majorHairSeenVisible(p) {
+      var yes = 0, no = 0, tol = G.isectTolCm || 0;
+      var vx = p.x / Es.a, vy = (p.y - CY) / Es.b, vz = p.z / Es.c, vl = Math.sqrt(vx * vx + vy * vy + vz * vz) || 1, fcMin = G.skinVisFc != null ? G.skinVisFc : 0.1;
+      for (var v = 0; v < cams.length; v++) { var c = cams[v]; if (!c.hull) continue;
+        if (G.isectFacing === true && (c.R[6] * vx + c.R[7] * vy + c.R[8] * vz) / vl < fcMin) continue;   // 교집합과 같게: 그 점을 등지거나 스치듯 보는 사진은 기권
+        var o = proj(c, p); if (!(o.z > 0)) continue;
+        if (o.ix < 0 || o.iy < 0 || o.ix >= c.iw || o.iy >= c.ih) continue;
+        if (camBlocked(c, p) || faceBlocks(c, p)) continue;
+        if (hairAt(c, o.ix, o.iy)) { yes++; continue; }
+        var h = c.hull, gx = Math.floor(o.ix / h.cp), gy = Math.floor(o.iy / h.cp);
+        var dcm = (gx < 0 || gy < 0 || gx >= h.gw || gy >= h.gh) ? 1e9 : h.D[gy * h.gw + gx] * (h.cmCell || 1);
+        if (dcm <= tol) continue;
+        no++;
+      }
+      if (no > yes) { G._isectNo = (G._isectNo || 0) + 1; if (yes > 0) G._voteSplit = (G._voteSplit || 0) + 1; return 0; }
+      if (no > 0) G._voteSaved = (G._voteSaved || 0) + 1;
+      return yes > 0 ? 1 : null;
+    }
     function allHairSeenVisible(p) {
-      if (G.aliveVote === 'vote') return voteHairSeenVisible(p);   // (11-16) 기본은 교집합(사용자: "넘침이 늘어났으면 내가 했던 교집합 규칙으로") · 무게 투표 켜기 REGROW.aliveVote='vote'
+      if (G.aliveVote === 'vote') return voteHairSeenVisible(p);
+      if (G.aliveVote === 'major') return majorHairSeenVisible(p);   // (11-16) 기본은 교집합(사용자: "넘침이 늘어났으면 내가 했던 교집합 규칙으로") · 무게 투표 켜기 REGROW.aliveVote='vote'
       var vx = p.x / Es.a, vy = (p.y - CY) / Es.b, vz = p.z / Es.c, vl = Math.sqrt(vx * vx + vy * vy + vz * vz) || 1, yes = 0, fcMin = G.skinVisFc != null ? G.skinVisFc : 0.1;
       /* (11-16) 기권은 가릴 때만 — 사용자: "가려진 자리는 기권". 예전엔 마주 보는 정도 < 0.1(등짐)도 기권이라 윤곽을 스치듯 보는 사진이 빠졌음
        *  (디버그 1112: 귀 뒤 옆머리 띠를 정면 사진이 실제로 보는데 기권 → 아무도 못 깎음). 되돌리기 REGROW.isectFacing=true */
@@ -3793,6 +3815,7 @@ var REGROW = (function () {
         var w = Math.max(0, 1 - arc / rise), wt = tanL > 0 ? Math.max(0, 1 - arc / tanL) : 1, Q = { x: pc[j].x + tx * wt + orr * w * rx, y: pc[j].y + ty * wt + orr * w * ry, z: pc[j].z + tz * wt + orr * w * rz };
         if (dFit) Q = (G.copyDepthMid !== false ? depthFitMid : depthFit)(Q, pc.vi);
         if (G.copyOwnHull ? copyOut(Q, pc.vi) : vote(Q) === 0) { if (++miss2 >= (G.copyMiss || 1)) { SC2.cut++; cutHit = true; break; } } else miss2 = 0;
+        if (pc[j].t !== undefined) Q.t = pc[j].t;   // (2026-11-28) 꼬리표 넘김(51 STAGE_TAG) — 옮겨 그린 점이 어느 사진 점이었는지
         out.push(Q); offV.push(dFit ? dOff : 0); offI.push(dFit ? pc.vi : -1);
       }
       /* (2026-11-03h) 끊긴 사진 결 이어 붙이기 — 사용자: "웨이브는 뒷머리 끝이 일자로 원래 끝나는데 중간만 끝까지 뻗어있어."
@@ -3862,6 +3885,7 @@ var REGROW = (function () {
             var wb = Math.max(0, 1 - arcN / blendL); wb = wb * wb * (3 - 2 * wb);
             var Qn2 = { x: pcN[jn].x + gX * wb, y: pcN[jn].y + gY * wb, z: pcN[jn].z + gZ * wb }; if (dFitN) Qn2 = (G.copyDepthMid !== false ? depthFitMid : depthFit)(Qn2, pcN.vi);
             if (G.copyOwnHull ? copyOut(Qn2, pcN.vi) : vote(Qn2) === 0) { if (++miss3 >= (G.copyMiss || 1)) { SC2.cut++; cutN = true; break; } } else miss3 = 0;
+            if (pcN[jn].t !== undefined) Qn2.t = pcN[jn].t;   // (2026-11-28) 꼬리표 넘김
             var Lp = out[out.length - 1]; arc += Math.hypot(Qn2.x - Lp.x, Qn2.y - Lp.y, Qn2.z - Lp.z); out.push(Qn2); offV.push(dFitN ? dOff : 0); offI.push(dFitN ? pcN.vi : -1); nAdd++;
           }
           dOff = saveOff; SC2.chainPts += nAdd; links++; chainedNow = true;
@@ -3877,7 +3901,7 @@ var REGROW = (function () {
         if (anyOff) {
           var sm = new Float64Array(offV.length);
           for (iO = 0; iO < offV.length; iO++) { if (offI[iO] < 0) continue; var sumO = 0, nO = 0; for (var kO = -KS; kO <= KS; kO++) { var jO = iO + kO; if (jO < 0 || jO >= offV.length || offI[jO] !== offI[iO]) continue; sumO += offV[jO]; nO++; } sm[iO] = sumO / nO; }
-          for (iO = 0; iO < offV.length; iO++) { if (offI[iO] < 0) continue; var dO = sm[iO] - offV[iO]; if (!dO) continue; var AR = cams[offI[iO]].R; out[iO] = { x: out[iO].x + AR[6] * dO, y: out[iO].y + AR[7] * dO, z: out[iO].z + AR[8] * dO }; }
+          for (iO = 0; iO < offV.length; iO++) { if (offI[iO] < 0) continue; var dO = sm[iO] - offV[iO]; if (!dO) continue; var AR = cams[offI[iO]].R, tO = out[iO].t; out[iO] = { x: out[iO].x + AR[6] * dO, y: out[iO].y + AR[7] * dO, z: out[iO].z + AR[8] * dO }; if (tO !== undefined) out[iO].t = tO; }   // (2026-11-28b) 꼬리표 그대로
         }
       }
       if (out.length < 3 || arc * cmU < (G.copyMinCm || 1)) { SC2.short++; return null; }
@@ -4323,8 +4347,10 @@ var REGROW = (function () {
               var sdd = grow(cell);
               if (!sdd) continue;
               if (G.strandCopy && G.copyEarly === false && SF && SF.strc && sdd.pts && sdd.pts.length) { var cp = copyFromStrands(sdd.pts[0]); if (cp) { sdd.pts = cp; if (sdd.rg) sdd.rg.copy = 1; } }   // (2026-11-03) 정리된 사진 가닥 그대로
+              var _tgSrc = sdd.pts;   // (2026-11-28b) 꼬리표 — 아래 잔결 걷어내기·마지막 다듬기가 점을 새로 만들며 t 를 버리던 것(디버그 2248: rg 0.006%) · 번호로 다시 붙임
               try { denoiseStrand(sdd); } catch (eDn) { dnStat.err = String(eDn && eDn.message || eDn); }   // (2026-11-09) 잔결 걷어내기 — 위 DN
               if (G.finalClip !== false && sdd.pts && sdd.pts.length >= 3) finalClip(sdd); else if (G.finalClip !== false && G.spikeLay !== false && sdd.pts && sdd.pts.length === 2) { try { spikeLay(sdd); } catch (eSL2) {} }   // (11-24 spike) 점 2개 가닥도 가시면 눕힘   // (2026-11-03u) 모든 가닥 — 아래 finalClip
+              if (typeof STAGE_TAG !== 'undefined' && STAGE_TAG.carry && sdd.pts && sdd.pts !== _tgSrc) { try { sdd.pts = STAGE_TAG.carry(_tgSrc, sdd.pts, 'index'); } catch (eTg) {} }   // 점 번호 그대로(눕히기·낮추기·가시 눕히기 = 같은 번호 · 자르기 = 앞부분 · 빔 채우기 = 뒤에 붙은 새 점은 꼬리표 없음)
               if (sdd._skinDrop) { st.skinDrop = (st.skinDrop || 0) + 1; continue; }   // (2026-11-08b) 뿌리 구간이 보이는 맨살 위 — 안 그림
               out.push(sdd); st.n++;
               st.sec[sdd.sec] = (st.sec[sdd.sec] || 0) + 1;
@@ -4882,6 +4908,7 @@ var REGROW = (function () {
         if (fit && fit.views.some(function (r) { return r.pitch || r.dyCm || r.scale !== 1; })) { G.camFitFirstMs = Math.round(workMs); return G.build(cb); }
       }
       G.model = model; G.src = photo;
+      try { if (typeof STAGE_TAG !== 'undefined' && STAGE_TAG.audit) { STAGE_TAG.audit('lift', photo && photo.strands); STAGE_TAG.audit('regrow', model && model.strands); } } catch (eTg) {}   // (2026-11-28b) 꼬리표 남은%
       try { G.viewCheck(model, (photo.occ && photo.occ.probe) || (state.hairOcc3D && state.hairOcc3D.probe) || null); } catch (eVC) { console.warn(TAG + ' 사진마다 확인 실패', eVC); }   // (2026-11-16 vchk)
       try { if (typeof SIL_LEN !== 'undefined') SIL_LEN.apply(model, photo, !!(G.stats && G.stats.isLong)); } catch (eSL) { console.warn('[실루엣 길이] 실패 — 그대로 둠', eSL); }   // (2026-11-10) 짧은 머리 끝 = 실루엣에서 잰 길이(42)
       try { G.layDown(model); } catch (eLD) { console.warn('[두께 안으로 눕히기] 실패 — 그대로 둠', eLD); }   // (2026-11-24 lay) 자른 뒤 남은 솟는 뿌리 구간 → 두께 안으로
@@ -5345,6 +5372,7 @@ var REGROW = (function () {
   /* 마네킹 상태에 맞춤 — 마네킹 OFF면 다시 기르기 켬 */
   G.sync = function () {
     var want = !mqOn();
+    want = false;   // (2026-11-29) 다시 기르기 끔 — lift0만 그림
     if (want === G.on) { if (want) G.refresh(); return; }
     if (want) {
       G.on = true; G.failedFor = null;
@@ -10074,25 +10102,43 @@ var BODY_OUT = (function () {
 /* ══ 조정 결과 가닥 — 바깥 단계 ══
    예전 기능 파일(48~)이 이 함수를 감싸던 순서 그대로 단계로 둔다(위가 바깥). 기본 계산은 아래 _adjComputeCore. */
 function computeAdjustedHair3DStrands(srcAngleFilter, stride){
+  /* (2026-11-29) lift0만 그림 — 다시 기르기·조정 계산·마감 단계를 모두 건너뜀.
+     state._hair3Dneutral = 사진에서 3D로 막 올린 가닥(13c buildHairStrandsFromPaths 결과) 그대로. */
+  const m = state._hair3Dneutral;
+  if(!m || !m.strands) return null;
+  const stp = Math.max(1, +stride || 1), out = [];
+  let acc = 0;
+  for(const st of m.strands){
+    if(srcAngleFilter && st.srcAngle !== srcAngleFilter) continue;
+    acc += 1/stp; if(acc < 1) continue; acc -= 1;
+    out.push(st);
+  }
+  return out;
+}
+function _computeAdjustedHair3DStrandsOld(srcAngleFilter, stride){
   const _cbT0 = COMB3D._beforeCompute();   // (옛 53) 빗질 통계 비움·모델 바뀌면 빗질 지움
+  /* (2026-11-28b) 꼬리표 — 마감 단계마다 앞 목록에서 t 를 이어 받고(같은 수·같은 순서일 때) 남은%를 적음(51 STAGE_TAG.trail) */
+  const _tgOn = typeof STAGE_TAG !== 'undefined' && STAGE_TAG.carryList, _tgRec = _tgOn && !srcAngleFilter && (stride == null || stride === 1);
+  const _tgStage = (name, prev, next) => { if(!_tgOn) return next; try{ next = STAGE_TAG.carryList(prev, next); if(_tgRec) STAGE_TAG.audit(name, next); }catch(e){} return next; };
   // (옛 48 가닥 수) 조정 화면 전체 요청이면 정해 둔 수만큼만 — 위 STRAND_BUDGET
   let out = (!srcAngleFilter && stride == null) ? STRAND_BUDGET._compute(srcAngleFilter, stride) : _adjComputeCore(srcAngleFilter, stride);
   // (옛 50 어깨) 몸통 안으로 들어간 점을 어깨·등 면에 얹음 — 13a SHOULDER
-  out = (typeof mqStyleWidthCapAll === 'function' ? mqStyleWidthCapAll(out) : out);   // (2026-11-23) 스타일 마네킹 폭 상한 — 윗머리 폭 그대로 내려오게(17a MQ_WIDTH_CAP)
-  out = riseFixAll(out);   // (2026-10-13i) 하늘로 솟은 뒷머리를 늘어뜨림(17a RISE_FIX) — 어깨 처리 전에
-  out = SHOULDER._apply(out);
-  out = BODY_OUT._apply(out);   // (2026-11-10c) 몸통 안에 든 점만 가까운 면(가슴 앞/등) 밖으로 — z만 옮김
-  out = (typeof tipFlareAll === 'function' ? tipFlareAll(out) : out);   // (2026-10-18 배포본) 17a 끝 벌어짐
+  out = _tgStage('mqStyleWidthCapAll', out, (typeof mqStyleWidthCapAll === 'function' ? mqStyleWidthCapAll(out) : out));   // (2026-11-23) 스타일 마네킹 폭 상한 — 윗머리 폭 그대로 내려오게(17a MQ_WIDTH_CAP)
+  out = _tgStage('riseFixAll', out, riseFixAll(out));   // (2026-10-13i) 하늘로 솟은 뒷머리를 늘어뜨림(17a RISE_FIX) — 어깨 처리 전에
+  out = _tgStage('SHOULDER._apply', out, SHOULDER._apply(out));
+  out = _tgStage('BODY_OUT._apply', out, BODY_OUT._apply(out));   // (2026-11-10c) 몸통 안에 든 점만 가까운 면(가슴 앞/등) 밖으로 — z만 옮김
+  out = _tgStage('tipFlareAll', out, (typeof tipFlareAll === 'function' ? tipFlareAll(out) : out));   // (2026-10-18 배포본) 17a 끝 벌어짐
   // (2026-10-13) 원본 머리에서 얼굴 앞을 가로지르는 가닥을 옆으로 비킴(17a FACE_CLEAR)
-  out = faceClearAll(out);
+  out = _tgStage('faceClearAll', out, faceClearAll(out));
   // (2026-11-15b) 눈썹컷 — 모양이 다 끝난 가닥을 눈썹 선에서(browCut 스타일만 · 17a BROW_CUT)
-  out = (typeof browCutAll === 'function' ? browCutAll(out) : out);
+  out = _tgStage('browCutAll', out, (typeof browCutAll === 'function' ? browCutAll(out) : out));
   // (옛 53) 빗질이 있는데 머리 모양이 바뀌었으면 결을 다시 읽어 둠 · 통계(17a COMB3D)
   COMB3D._afterCompute(out, srcAngleFilter, stride, _cbT0);
   // (옛 55 잔머리 정리) 곱슬이면 몸통에서 벗어난 잔머리 꼬리를 자름(17a FLY_TRIM)
-  out = FLY_TRIM._apply(out);
+  out = _tgStage('FLY_TRIM._apply', out, FLY_TRIM._apply(out));
   FLOW_SPEC._afterCompute();   // (옛 59) 걸고 난 뒤 처음 다 만든 자리에서 한 줄
-  out = PHOTO_CHECK._apply(out); // (옛 60) 원본 대조 — 결 맞추기·윤곽 밖 잘라내기(07b)
+  out = _tgStage('PHOTO_CHECK._apply', out, PHOTO_CHECK._apply(out)); // (옛 60) 원본 대조 — 결 맞추기·윤곽 밖 잘라내기(07b)
+  try{ if(typeof STAGE_TAG !== 'undefined' && STAGE_TAG.audit && !srcAngleFilter && (stride == null || stride === 1)) STAGE_TAG.audit('final', out); }catch(eTg){}
   return out;
 }
 /* 기본 계산: 기하(캐시) → 필터 → 기능 마감 단계들 */
@@ -10183,6 +10229,7 @@ function _adjGeometry(srcAngleFilter, stride){
        && _cutHash01(st) > Math.max(0, sec.density) / 100) continue;
     const ratio = sectionLengthRatio(st.sec, sec.length);
     let pts = adjustStrandGeom(st, null, uni);                     // ①~⑦ (아래 함수)
+    if(typeof STAGE_TAG !== 'undefined' && STAGE_TAG.carry) pts = STAGE_TAG.carry(st.pts, pts);   // (2026-11-28b) 꼬리표 — 시술 연산자들이 점을 새로 만듦 · 같은 수면 번호, 다르면 뿌리에서 잰 호길이
     /* ⑧ 세그멘테이션 재클립 — "세그멘테이션 밖에는 안 그린다"를 3D에도.
        늘린 만큼(ratio>1)은 나가는 게 맞으므로 그 호길이만큼 여유를 준다. */
     /* ── 문턱 ① — 앞머리는 <b>사진 점유로 판정하지 않는다</b> (2026-09-02 3차) ──
@@ -10224,6 +10271,7 @@ function _adjGeometry(srcAngleFilter, stride){
        한 번</b> 재고 모델에 붙여 둔다 — 모델이 다시 만들어지면 같이 사라진다.
        ⚠ 되돌리기(split=false)에서는 색을 여기서 정해야 예전과 같은 배열이 된다.
          그래서 두 필드를 <b>같이</b> 싣는다(필터가 그냥 통과시키므로 무해하다). */
+    if(typeof STAGE_TAG !== 'undefined' && STAGE_TAG.carry) pts = STAGE_TAG.carry(st.pts, pts, 'arc');   // (2026-11-28b) 재클립·빗질이 새로 만든 점(끝 보간 등)도 호길이로
     if(st._ch === undefined) st._ch = _cutHash01(st);
     out.push(ADJ_CACHE.split
       ? { pts, sec: st.sec, srcAngle: st.srcAngle, h: st._ch,
@@ -10265,6 +10313,9 @@ function _adjGeometry(srcAngleFilter, stride){
      · 자름이 과하게 큼 → occThr/offRun이 빡빡하거나 포즈·마스크가 어긋남 */
 let _adjClipSig = '', _adjClipAt = 0;
 function logAdjustedClip(acc, kept, preDensity){
+  /* (2026-11-28) 마지막 재클립 숫자를 51 STAGE_DIAG 표에 싣는다(찍기 억제와 무관하게 항상 갱신) */
+  if(typeof STAGE_DIAG !== 'undefined') STAGE_DIAG.lastClip = { kept, preDensity: !!preDensity, trimmed: acc.trimmed, removedPts: acc.removedPts,
+    faceBlocked: acc.faceBlocked || 0, growN: acc.growN || 0, n: acc.n, on: !!HAIR_OCC3D.clipAdjusted, at: Date.now() };
   const sig = acc.trimmed + '/' + kept + '/' + (acc.faceBlocked||0);
   const now = Date.now();
   if(sig === _adjClipSig || now - _adjClipAt < 1000) return;
