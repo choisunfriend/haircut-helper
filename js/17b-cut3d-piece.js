@@ -5372,6 +5372,7 @@ var REGROW = (function () {
   /* 마네킹 상태에 맞춤 — 마네킹 OFF면 다시 기르기 켬 */
   G.sync = function () {
     var want = !mqOn();
+    want = false;   // (2026-11-29) 다시 기르기 끔 — lift0만 그림
     if (want === G.on) { if (want) G.refresh(); return; }
     if (want) {
       G.on = true; G.failedFor = null;
@@ -10101,6 +10102,20 @@ var BODY_OUT = (function () {
 /* ══ 조정 결과 가닥 — 바깥 단계 ══
    예전 기능 파일(48~)이 이 함수를 감싸던 순서 그대로 단계로 둔다(위가 바깥). 기본 계산은 아래 _adjComputeCore. */
 function computeAdjustedHair3DStrands(srcAngleFilter, stride){
+  /* (2026-11-29) lift0만 그림 — 다시 기르기·조정 계산·마감 단계를 모두 건너뜀.
+     state._hair3Dneutral = 사진에서 3D로 막 올린 가닥(13c buildHairStrandsFromPaths 결과) 그대로. */
+  const m = state._hair3Dneutral;
+  if(!m || !m.strands) return null;
+  const stp = Math.max(1, +stride || 1), out = [];
+  let acc = 0;
+  for(const st of m.strands){
+    if(srcAngleFilter && st.srcAngle !== srcAngleFilter) continue;
+    acc += 1/stp; if(acc < 1) continue; acc -= 1;
+    out.push(st);
+  }
+  return out;
+}
+function _computeAdjustedHair3DStrandsOld(srcAngleFilter, stride){
   const _cbT0 = COMB3D._beforeCompute();   // (옛 53) 빗질 통계 비움·모델 바뀌면 빗질 지움
   /* (2026-11-28b) 꼬리표 — 마감 단계마다 앞 목록에서 t 를 이어 받고(같은 수·같은 순서일 때) 남은%를 적음(51 STAGE_TAG.trail) */
   const _tgOn = typeof STAGE_TAG !== 'undefined' && STAGE_TAG.carryList, _tgRec = _tgOn && !srcAngleFilter && (stride == null || stride === 1);
