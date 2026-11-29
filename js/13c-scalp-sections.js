@@ -2237,6 +2237,8 @@ function buildHairStrandsFromPaths(){
   }
   // (10차) 정규 3D 모델 stash — 조정 화면 되쏘기(projectHair3DToView)의 소스.
   // (2026-08-01) field를 함께 stash — 되쏘기·이식 쪽에서 결을 다시 참조할 수 있게.
+  /* (2026-11-29) 다른 사진들로 깊이 주기 — 54 LIFT_DEPTH(자기 사진 시선 따라 앞뒤로만) */
+  try{ if(typeof LIFT_DEPTH !== 'undefined' && LIFT_DEPTH.on && occProbe) LIFT_DEPTH.apply(canonicalStrands, occProbe, yTop, CY); }catch(eLD){ console.warn('[깊이 주기] 실패', eLD); }
   /* (2026-11-28) 올린 직후 가닥을 따로 남김 — 다시 기르기·가닥 수 맞추기가 모델을 바꾸기 <b>전</b> 상태(51 STAGE_DIAG 'lift0') */
   if(typeof STAGE_TAG !== 'undefined' && STAGE_TAG.on) STAGE_TAG.lifted = canonicalStrands.slice();
   try{ if(typeof STAGE_TAG !== 'undefined' && STAGE_TAG.audit) STAGE_TAG.audit('lift0', canonicalStrands); }catch(eTg){}
