@@ -22,8 +22,9 @@ var LIFT_ALIGN = (function () {
   var A = {
     on: true,
     ITER: 30, TRIM: 0.10,
-    MAX_DEG: 15, MAX_SCALE: 0.10, MAX_MOVE_CM: 3,
-    MIN_GAIN: 0.002,          // F1이 이만큼은 올라야 채택
+    // (2026-11-29) 안전장치 끔 — 원래 값: MAX_DEG 15 · MAX_SCALE 0.10 · MAX_MOVE_CM 3 · MIN_GAIN 0.002
+    MAX_DEG: Infinity, MAX_SCALE: Infinity, MAX_MOVE_CM: Infinity,
+    MIN_GAIN: -Infinity,      // F1이 이만큼은 올라야 채택 (-Infinity = 항상 채택)
     xf: null,                 // 채택된 변환 { R(9), s, cF, cL }
     last: null,               // 마지막 맞춤 결과(채택 여부와 상관없이)
     dirty: true,
@@ -244,7 +245,8 @@ var LIFT_ALIGN = (function () {
 var REGROW_FIX = (function () {
   'use strict';
   var TAG = '[다시 기르기 사진 보정]';
-  var F = { on: true, ROOT_CM: 1.0, MAX_PULL_CM: 4, MIN_MOVE_CM: 0.2, FEATHER: 3, MIN_GAIN: 0.0005, last: null };
+  var F = { on: true, ROOT_CM: 1.0, MAX_PULL_CM: Infinity, MIN_MOVE_CM: 0.2, FEATHER: 3, MIN_GAIN: -Infinity,   // (2026-11-29) 안전장치 끔 — 원래 MAX_PULL_CM 4 · MIN_GAIN 0.0005
+    last: null };
 
   function ptsOf(st) { return (st && (st.pts || st.points)) || (Array.isArray(st) ? st : null); }
   function cmPer() { var cm = null; try { cm = modelCmPerUnit(); } catch (e) {} return cm > 0 ? cm : 16.36; }

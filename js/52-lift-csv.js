@@ -143,23 +143,31 @@ var LIFT_CSV = (function () {
     document.body.appendChild(a); a.click(); setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
   }
 
-  /* 받기: ① 가장 가까운 후보 점 CSV ② 가장 최근 lift0 CSV(1위가 lift0가 아닐 때) ③ 채점표 CSV */
+  /* 받기 (2026-11-29): ① 최종 가닥(lift0 정렬 반영) ② 가장 최근 lift0 ③ 채점표 — 항상 셋 다 */
   L.download = function () {
-    var rows = L.score();
-    var stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 12);
-    if (!rows || !rows.length) {
-      if (!L.snaps.length) { alert('저장된 lift0가 없습니다. 3D 결과를 한 번 만든 뒤 눌러 주세요.'); return; }
-      var s0 = L.snaps[L.snaps.length - 1]; save('lift0_' + stamp + '.csv', strandsCsv(s0.name, s0.strands)); return;
-    }
-    var best = rows[0];
-    save('best_' + best.name.replace(/[^\w#]/g, '') + '_' + stamp + '.csv', strandsCsv(best.name, best.src.strands));
+    var stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 12), k = 0;
+    function later(fn) { setTimeout(fn, 400 * (k++)); }
+    var fin = null;
+    try { if (typeof computeAdjustedHair3DStrands === 'function') fin = computeAdjustedHair3DStrands(); } catch (e) { console.warn(TAG + ' final 실패', e); }
     var lastLift = L.snaps[L.snaps.length - 1];
-    if (lastLift && best.src.strands !== lastLift.strands) setTimeout(function () { save('lift0_' + stamp + '.csv', strandsCsv(lastLift.name, lastLift.strands)); }, 400);
-    setTimeout(function () { save('scores_' + stamp + '.csv', scoreCsv(rows)); }, 800);
+    if (!(fin && fin.length) && !lastLift) { alert('3D 결과가 없습니다. 3D 결과를 한 번 만든 뒤 눌러 주세요.'); return; }
+    if (fin && fin.length) later(function () { save('final_' + stamp + '.csv', strandsCsv('final', fin)); });
+    if (lastLift) later(function () { save('lift0_' + stamp + '.csv', strandsCsv(lastLift.name, lastLift.strands)); });
+    var rows = null; try { rows = L.score(); } catch (e) {}
+    if (rows && rows.length) later(function () { save('scores_' + stamp + '.csv', scoreCsv(rows)); });
   };
 
-  /* (2026-11-29) 화면 버튼은 뺌 — 수집·채점은 53-lift-align이 계속 씀. 받기는 콘솔 LIFT_CSV.download() */
-  function showBtn() {}
+  /* 화면 버튼 — 오른쪽 아래 고정 */
+  function showBtn() {
+    if (document.getElementById('liftCsvBtn')) return;
+    var b = document.createElement('button');
+    b.id = 'liftCsvBtn'; b.type = 'button'; b.textContent = 'CSV 받기';
+    b.title = '최종 가닥 · lift0 · 채점표 CSV 내려받기';
+    b.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:99999;padding:8px 14px;border:0;border-radius:8px;background:#222;color:#fff;font-size:14px;opacity:.85;cursor:pointer';
+    b.onclick = function () { try { L.download(); } catch (e) { console.warn(TAG + ' 받기 실패', e); alert('CSV 받기 실패: ' + e.message); } };
+    document.body.appendChild(b);
+  }
+  if (document.body) showBtn(); else document.addEventListener('DOMContentLoaded', showBtn);
 
   console.log(TAG + ' 설치 — lift0 대입마다 사본 저장(최대 ' + L.max + ') · LIFT_CSV.score() / LIFT_CSV.download() · 끄기 LIFT_CSV.on=false');
   return L;
