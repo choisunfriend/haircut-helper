@@ -23,6 +23,13 @@
  *   ③ 점마다 고른 이동량을 가닥 따라 믿음 무게로 부드럽게 이어 가닥 전체에 적용(결 모양 유지).
  *
  * 자리: 13c buildHairStrandsFromPaths 끝, state.hair3D에 넣기 직전(LIFT_DEPTH.apply(strands, occProbe, yTop, CY, viewCal)).
+ * (c · 11-29) 사용자: "yaw값은 일단 빼고 4,5번 강화해서" · "광택 띠는 각도 따라 달라 빼고, 가르마·컬덩어리는 촬영 동안 고정"
+ *   ① 기본 꺼짐 — 실측 PnP 42°를 71.7°로(상한 30°에 닿음) 틀면서 점수는 거의 안 올랐음(P 29→33% · R 99→99%).
+ *   ④ 가르마·가마: 뿌리 가까이(FR≤0.3)에서 가닥 방향이 양쪽으로 벌어지는 칸. A에서 가르마인 점은 B에서도 가르마여야.
+ *   ⑤ 컬 덩어리: 17b 타래 조각 지도. A에서 조각 위인 점은 B에서도 조각 위 + 폭(cm)이 비슷해야. 광택 띠는 안 씀.
+ *   같은 가닥 표(②)는 이 두 자리에서만(strandAll=false). 나머지 점은 머리 영역·결만.
+ *   최고 깊이가 1.2cm 넘게 떨어진 차선보다 marginMin 넘게 낫지 않으면 안 옮김 · 이동 상한 5cm.
+ *   기준선 줄: 독특한 점의 특징 일치를 안 옮김 / 아무 깊이 / 고른 깊이로 비교.
  * 끄기: LIFT_DEPTH.on=false · yaw 맞춤만 끄기 LIFT_DEPTH.yawFit=false · 같은 가닥 표만 끄기 LIFT_DEPTH.wStrand=0
  * 상태: LIFT_DEPTH.lines().join('\n') (진단 패널에도 나옴)
  */
@@ -40,10 +47,18 @@ var LIFT_DEPTH = (function () {
     smoothR: 6, minConfFrac: 0.05,
     skullK: 0.97,
     /* ① 실루엣 yaw 맞춤 */
-    yawFit: true, yawSpan: 30, yawStep: 2, yawFine: 0.5, yawMinGain: 0.006, yawPrior: 0.0006,   // 점수/도
+    yawFit: false, yawSpan: 30, yawStep: 2, yawFine: 0.5, yawMinGain: 0.006, yawPrior: 0.0006,   // 점수/도
     yawSampleS: 3, yawSampleP: 3, recallCols: 50, wRecall: 0.5,
     /* ② 같은 가닥 */
-    wStrand: 0.8, strandSigmaCells: 1.5
+    wStrand: 0.8, strandSigmaCells: 1.5,
+    strandAll: false,  // (11-29c) false = 아무 가닥이나 짝짓지 않고 가르마·컬 덩어리 자리에서만 같은 가닥 표
+    /* ④ 공통 지점 — 가르마·가마(뿌리 가까이에서 결이 양쪽으로 갈라지는 선) */
+    wPart: 1.2, partR: 5, partMin: 0.35, partRootFr: 0.3,
+    /* ⑤ 독특한 자리 — 컬 덩어리(타래 조각: 밝은 겉면 · 촬영 동안 고정) */
+    wClump: 0.8, clumpMinN: 15, clumpWidthTol: 0.5, clumpMissPen: 0.4,
+    /* 애매하면 안 옮김 — 최고 깊이가 떨어진 차선보다 이만큼 나아야(점수) · 차선은 sepCm 넘게 떨어진 후보 */
+    marginMin: 0.25, sepCm: 1.2,
+    maxMoveCm: 5      // 가닥 점 이동 상한
   }, W.LIFT_DEPTH || {});
   D.stats = null;
 
@@ -151,7 +166,7 @@ var LIFT_DEPTH = (function () {
 
   /* ── ② 같은 가닥 격자: 사진 B에서 올린 가닥을 B 사진 칸에 굽기(칸마다 가운데에 가장 가까운 점 · 뿌리→끝 방향) ── */
   function bakeStrands(c, strands, yTop, CY) {
-    var N = c.gw * c.gh, PX = new Float32Array(N), PY = new Float32Array(N), TX = new Float32Array(N), TY = new Float32Array(N), DD = new Float32Array(N).fill(1e9), HAS = new Uint8Array(N), q = [0, 0], cnt = 0;
+    var N = c.gw * c.gh, PX = new Float32Array(N), PY = new Float32Array(N), TX = new Float32Array(N), TY = new Float32Array(N), DD = new Float32Array(N).fill(1e9), HAS = new Uint8Array(N), FR = new Float32Array(N), q = [0, 0], cnt = 0;
     for (var si = 0; si < strands.length; si++) {
       var s = strands[si], P = s && s.pts; if (!P || P.length < 2 || s.srcAngle !== c.angle) continue;
       for (var j = 0; j < P.length; j++) {
@@ -164,10 +179,49 @@ var LIFT_DEPTH = (function () {
         var ex = (R[0] * tx + R[1] * ty + R[2] * tz) / c.s, ey = (R[3] * tx + R[4] * ty + R[5] * tz) / c.sy, el = Math.hypot(ex, ey);
         if (!(el > 1e-9)) continue;
         if (!HAS[id]) cnt++;
-        DD[id] = dd; PX[id] = q[0]; PY[id] = q[1]; TX[id] = ex / el; TY[id] = ey / el; HAS[id] = 1;
+        DD[id] = dd; PX[id] = q[0]; PY[id] = q[1]; TX[id] = ex / el; TY[id] = ey / el; HAS[id] = 1; FR[id] = j / (P.length - 1);
       }
     }
-    c.st = { PX: PX, PY: PY, TX: TX, TY: TY, HAS: HAS, n: cnt };
+    c.st = { PX: PX, PY: PY, TX: TX, TY: TY, HAS: HAS, FR: FR, n: cnt };
+    bakePart(c);
+  }
+
+  /* ── ④ 가르마·가마 지도: 뿌리 가까운 칸에서 가닥 방향(뿌리→끝)이 양쪽으로 벌어지는 정도(발산) ──
+     사진 위 +y 관례: div = ∂TX/∂x + ∂TY/∂(위). 끝이 벌어지는 자리(끝 갈라짐)는 FR(뿌리→끝 비율)로 뺌. */
+  function bakePart(c) {
+    var S = c.st, gw = c.gw, gh = c.gh, r = D.partR, PT = new Float32Array(gw * gh), n = 0;
+    /* 가르마 가운데는 가닥이 없는 틈이라 칸 자체는 비어 있음 — 양쪽으로 1..r칸 안에서 제일 가까운 뿌리 가까운 가닥을 찾음 */
+    function near(id, step, k0) { for (var k = 1; k <= r; k++) { var q = id + step * k; if (q >= 0 && q < gw * gh && S.HAS[q] && S.FR[q] <= D.partRootFr) return q; } return -1; }
+    for (var y = r; y < gh - r; y++) for (var x = r; x < gw - r; x++) {
+      var id = y * gw + x; if (!c.M[id] || (S.HAS[id] && S.FR[id] > D.partRootFr)) continue;
+      var l = near(id, -1), rr = near(id, 1), up = near(id, -gw), dn = near(id, gw), dv = 0, m = 0;
+      if (l >= 0 && rr >= 0) { dv += S.TX[rr] - S.TX[l]; m++; }
+      if (up >= 0 && dn >= 0) { dv += S.TY[up] - S.TY[dn]; m++; }
+      if (!m) continue;
+      var v = (dv / m) / 1.2; if (v < D.partMin) continue;
+      PT[id] = v > 1 ? 1 : v; n++;
+    }
+    c.part = PT; c.partN = n;
+  }
+  function partAt(c, gx, gy) {   // 3×3 최댓값
+    var b = 0; for (var yy = Math.max(0, gy - 1); yy <= Math.min(c.gh - 1, gy + 1); yy++) for (var xx = Math.max(0, gx - 1); xx <= Math.min(c.gw - 1, gx + 1); xx++) { var v = c.part[yy * c.gw + xx]; if (v > b) b = v; }
+    return b;
+  }
+
+  /* ── ⑤ 컬 덩어리 지도: 17b clumpsFor(뷰) — 마스크 픽셀 → 조각 번호 · 조각 폭(cm) ── */
+  function bakeClump(c, cm) {
+    c.cl = null;
+    try {
+      var cl = (typeof REGROW !== 'undefined' && REGROW.clumpsFor) ? REGROW.clumpsFor(c.angle) : null, mi = state.hairMasks && state.hairMasks[c.angle];
+      if (!cl || !mi || !cl.lab || cl.n < D.clumpMinN) return;
+      var kx = cl.W / (mi.w || cl.W), ky = cl.H / (mi.h || cl.H), cmPx = c.s * cm / (kx || 1);
+      c.cl = { lab: cl.lab, W: cl.W, H: cl.H, kx: kx, ky: ky, wid: cl.wid, cmPx: cmPx, n: cl.n };
+    } catch (e) { c.cl = null; }
+  }
+  function clumpAt(c, ix, iy) {  // → 조각 폭(cm) · 0 = 조각 아님
+    var C = c.cl; if (!C) return -1;
+    var lx = Math.floor(ix * C.kx), ly = Math.floor(iy * C.ky); if (lx < 0 || ly < 0 || lx >= C.W || ly >= C.H) return 0;
+    var lb = C.lab[ly * C.W + lx]; return lb > 0 ? (C.wid[lb] || 1) * C.cmPx : 0;
   }
 
   function apply(strands, probe, yTop, CY, viewCal) {
@@ -184,10 +238,15 @@ var LIFT_DEPTH = (function () {
     st.yawMs = Math.round(performance.now() - tY);
     /* ② 준비 */
     var useStrand = D.wStrand > 0;
-    if (useStrand) cams.forEach(function (c) { bakeStrands(c, strands, yTop, CY); });
+    cams.forEach(function (c) { bakeStrands(c, strands, yTop, CY); bakeClump(c, cm); });   // 가르마 지도가 가닥 격자에서 나와서 늘 굽음
+    st.partCells = {}; st.clumpViews = []; cams.forEach(function (c) { st.partCells[c.angle] = c.partN; if (c.cl) st.clumpViews.push(c.angle + ' ' + c.cl.n); });
+    st.dPts = 0; st.dPart = 0; st.dClump = 0; st.amb = 0; st.f0 = 0; st.fB = 0; st.fR = 0; st.fN = 0; st.capped = 0;
+    var sepK = 0, q2 = [0, 0], rnd = 12345;
     var byName = {}; cams.forEach(function (c, i) { byName[c.angle] = i; });
     var K = D.K, span = D.spanCm / cm, ts = new Float32Array(K), dt = 2 * span / (K - 1);
     for (var k = 0; k < K; k++) ts[k] = -span + dt * k;
+    sepK = Math.max(1, Math.ceil((D.sepCm / cm) / dt)); var k0 = K >> 1, capU = D.maxMoveCm / cm;
+    var fk = new Float32Array(K), fu = new Float32Array(K);
     var ia2 = 1 / (E.a * E.a), ib2 = 1 / (E.b * E.b), ic2 = 1 / (E.c * E.c), sk2 = D.skullK * D.skullK;
     var sc = new Float32Array(K), smk = new Float32Array(K), usk = new Float32Array(K);
     
@@ -199,10 +258,15 @@ var LIFT_DEPTH = (function () {
         var p = P[j], pa = P[Math.max(0, j - 1)], pb = P[Math.min(n - 1, j + 1)];
         var tx = pb.x - pa.x, ty = pb.y - pa.y, tz = pb.z - pa.z;
         var bestK = 0, best = -1e9, U = 0;
+        /* 이 점이 자기 사진 A에서 독특한 자리인가 — 가르마(pA) · 컬 덩어리(wA cm) */
+        proj(A, A.R, p.x, p.y - CY, p.z, yTop, CY, q2);
+        var agx = (q2[0] / A.cell) | 0, agy = (q2[1] / A.cell) | 0, inA = q2[0] >= 0 && q2[1] >= 0 && agx < A.gw && agy < A.gh;
+        var pA = inA && D.wPart > 0 ? partAt(A, agx, agy) : 0, wA = inA && D.wClump > 0 ? clumpAt(A, q2[0], q2[1]) : -1;
+        var dA = Math.max(pA, wA > 0 ? 1 : 0); if (dA > 0) { st.dPts++; if (pA > 0) st.dPart++; if (wA > 0) st.dClump++; }
         for (k = 0; k < K; k++) {
           var t = ts[k], px = p.x + t * A.vx, py = p.y + t * A.vy, pz = p.z + t * A.vz, wy = py - CY;
           var nx = px * ia2, ny = wy * ib2, nz = pz * ic2, nl = Math.hypot(nx, ny, nz) || 1;
-          var score = 0, used = 0, smt = 0;
+          var score = 0, used = 0, smt = 0, fsum = 0, fuse = 0;
           for (var ci = 0; ci < cams.length; ci++) {
             if (ci === ai) continue;
             var c = cams[ci], R = c.R;
@@ -221,7 +285,14 @@ var LIFT_DEPTH = (function () {
                 if (coh > 0) { var cs = Math.cos(c.A[id] - Math.atan2(ey, ex)); v += D.wOrient * coh * (2 * cs * cs - 1); }
               }
               /* 같은 가닥: 3×3 칸에서 B 가닥 점 중 가장 가까운 것 · 뿌리→끝 방향이 같아야 */
-              if (useStrand && c.st && el > 1e-9) {
+              /* ④ 가르마는 가르마로 */
+              if (pA > 0) { var pb2 = partAt(c, gx, gy); v += D.wPart * pA * (2 * pb2 - 1); fsum += vis * pb2; fuse += vis; }
+              /* ⑤ 컬 덩어리는 컬 덩어리로(폭이 비슷해야) — B에 조각 지도가 있을 때만 */
+              if (wA > 0 && c.cl) {
+                var wB = clumpAt(c, ix, iy), cmatch = wB > 0 ? Math.exp(-Math.abs(Math.log(wA / wB)) / D.clumpWidthTol) : 0;
+                v += D.wClump * (wB > 0 ? cmatch : -D.clumpMissPen); fsum += vis * cmatch; fuse += vis;
+              }
+              if (useStrand && c.st && el > 1e-9 && (D.strandAll || dA > 0)) {
                 var S = c.st, bd = 1e18, bi = -1, xx, yy;
                 for (yy = Math.max(0, gy - 1); yy <= Math.min(c.gh - 1, gy + 1); yy++) for (xx = Math.max(0, gx - 1); xx <= Math.min(c.gw - 1, gx + 1); xx++) {
                   var id2 = yy * c.gw + xx; if (!S.HAS[id2]) continue;
@@ -229,7 +300,7 @@ var LIFT_DEPTH = (function () {
                 }
                 if (bi >= 0) {
                   var sg = D.strandSigmaCells * c.cell, cpol = (S.TX[bi] * ex + S.TY[bi] * ey) / el;   // 둘 다 화면 위 + 관례 · 뿌리→끝
-                  if (cpol > 0) { var m = Math.exp(-bd / (sg * sg)) * cpol; v += D.wStrand * m; smt += vis * m; }
+                  if (cpol > 0) { var m = Math.exp(-bd / (sg * sg)) * cpol * (D.strandAll ? 1 : dA); v += D.wStrand * m; smt += vis * m; }
                 }
               }
             }
@@ -237,14 +308,22 @@ var LIFT_DEPTH = (function () {
           }
           if ((px * px) * ia2 + (wy * wy) * ib2 + (pz * pz) * ic2 < sk2) score -= D.wSkull;
           score -= D.wMove * Math.abs(t) * used;
-          sc[k] = score; usk[k] = used; smk[k] = smt; if (used > U) U = used;
+          sc[k] = score; usk[k] = used; smk[k] = smt; fk[k] = fsum; fu[k] = fuse; if (used > U) U = used;
           if (score > best) { best = score; bestK = k; }
         }
         /* 포물선 보간 — 후보 간격보다 촘촘하게 */
         var tBest = ts[bestK];
         if (bestK > 0 && bestK < K - 1) { var y0 = sc[bestK - 1], y1 = sc[bestK], y2 = sc[bestK + 1], den = y0 - 2 * y1 + y2; if (den < -1e-9) tBest += Math.max(-0.5, Math.min(0.5, 0.5 * (y0 - y2) / den)) * dt; }
-        var arr = sc.slice().sort();
-        tb[j] = tBest; wc[j] = U > 0.2 ? Math.max(0, best - arr[K >> 1]) : 0;
+        /* 애매하면 안 옮김 — sepK 넘게 떨어진 차선과의 차가 믿음 무게 */
+        var second = -1e9; for (k = 0; k < K; k++) if (Math.abs(k - bestK) > sepK && sc[k] > second) second = sc[k];
+        var margin = best - second;
+        if (U > 0.2 && margin < D.marginMin) { st.amb++; tb[j] = 0; wc[j] = 0; }
+        else { tb[j] = tBest; wc[j] = U > 0.2 ? Math.max(0, margin) : 0; }
+        /* 기준선 — 독특한 점의 특징 일치: 안 옮겼을 때(t=0) · 고른 깊이 · 아무 깊이 */
+        if (dA > 0 && fu[k0] > 0 && fu[bestK] > 0) {
+          rnd = (rnd * 1103515245 + 12345) & 0x7fffffff; var kr = rnd % K;
+          st.f0 += fk[k0] / fu[k0]; st.fB += fk[bestK] / fu[bestK]; st.fR += fu[kr] > 0 ? fk[kr] / fu[kr] : 0; st.fN++;
+        }
         if (U > 0.2) { ePts++; if (usk[bestK] > 0 && smk[bestK] / usk[bestK] > 0.5) mPts++; }
       }
       st.evalPts += ePts; st.matchPts += mPts; if (ePts && mPts >= 0.3 * ePts) st.matchStrands++;
@@ -261,6 +340,8 @@ var LIFT_DEPTH = (function () {
       var np = new Array(n);
       for (j = 0; j < n; j++) {
         var o = P[j], dd = tt[j];
+        if (dd > capU) { dd = capU; st.capped++; } else if (dd < -capU) { dd = -capU; st.capped++; }
+        tt[j] = dd;
         np[j] = Object.assign({}, o, { x: o.x + dd * A.vx, y: o.y + dd * A.vy, z: o.z + dd * A.vz });
         var ad = Math.abs(dd) * cm; st.sumAbs += ad; if (ad > st.maxAbs) st.maxAbs = ad; st.pts++;
       }
@@ -268,7 +349,7 @@ var LIFT_DEPTH = (function () {
       var pv = st.perView[s.srcAngle] || (st.perView[s.srcAngle] = { moved: 0, sum: 0, n: 0 });
       pv.moved++; for (j = 0; j < n; j++) { pv.sum += tt[j] * cm; pv.n++; }
     }
-    cams.forEach(function (c) { c.st = null; });
+    cams.forEach(function (c) { c.st = null; c.part = null; c.cl = null; });
     st.ms = Math.round(performance.now() - t0);
     D.stats = st;
     D.lines().forEach(function (l) { console.log(l); });
@@ -286,8 +367,12 @@ var LIFT_DEPTH = (function () {
         ' P ' + Math.round(y.P0 * 100) + '→' + Math.round(y.P1 * 100) + '% R ' + Math.round(y.R0 * 100) + '→' + Math.round(y.R1 * 100) + '%';
     }).join(' · ') : ''));
     L.push('  ② 같은 가닥 찾기' + (D.wStrand > 0 ? ' — 고른 깊이에서 다른 사진 가닥과 같은 방향으로 겹친 점 ' + (s.evalPts ? Math.round(100 * s.matchPts / s.evalPts) : 0) + '% (' + s.matchPts + '/' + s.evalPts + ') · 짝 찾은 가닥(점 30% 이상) ' + s.matchStrands + ' · 무게 ' + D.wStrand + ' (끄기 LIFT_DEPTH.wStrand=0)' : ' 꺼짐'));
+    L.push('  ④ 가르마·가마' + (D.wPart > 0 ? ' — 칸 ' + Object.keys(s.partCells || {}).map(function (k) { return k + ' ' + s.partCells[k]; }).join(' · ') + ' · 이 자리 점 ' + (s.dPart || 0) + ' (끄기 LIFT_DEPTH.wPart=0)' : ' 꺼짐'));
+    L.push('  ⑤ 컬 덩어리' + (D.wClump > 0 ? ' — 조각 지도 ' + ((s.clumpViews && s.clumpViews.length) ? s.clumpViews.join(' · ') : '없음(곧은 머리이거나 ' + D.clumpMinN + '개 미만)') + ' · 이 자리 점 ' + (s.dClump || 0) + ' (끄기 LIFT_DEPTH.wClump=0)' : ' 꺼짐'));
+    L.push('  기준선(독특한 점 ' + (s.fN || 0) + '개의 특징 일치 · 높을수록 맞음) — 안 옮김 ' + (s.fN ? Math.round(100 * s.f0 / s.fN) : '-') + '% · 아무 깊이 ' + (s.fN ? Math.round(100 * s.fR / s.fN) : '-') + '% · 고른 깊이 ' + (s.fN ? Math.round(100 * s.fB / s.fN) : '-') + '%  ← 고른 깊이가 둘보다 확실히 높아야 제 역할');
+    L.push('  애매해서 안 옮긴 점 ' + (s.amb || 0) + ' (차선과 차 < ' + D.marginMin + ' · 차선은 ' + D.sepCm + 'cm 밖) · 상한 ' + D.maxMoveCm + 'cm에 걸린 점 ' + (s.capped || 0));
     return L;
   };
-  console.log(TAG + ' 설치 — ① 실루엣으로 옆·뒤 yaw 맞춤 → ② 자기 사진 시선 따라 앞뒤로만 옮기며 다른 사진의 머리 영역·결·같은 가닥에 맞춤 · 끄기 LIFT_DEPTH.on=false');
+  console.log(TAG + ' 설치 — ① yaw 맞춤 기본 꺼짐(PnP 그대로) → ② 자기 사진 시선 따라 앞뒤로만 옮기며 다른 사진의 머리 영역·결·같은 가닥에 맞춤 · 끄기 LIFT_DEPTH.on=false');
   return D;
 })();
