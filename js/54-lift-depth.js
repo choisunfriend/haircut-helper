@@ -57,8 +57,18 @@ var LIFT_DEPTH = (function () {
     /* ⑤ 독특한 자리 — 컬 덩어리(타래 조각: 밝은 겉면 · 촬영 동안 고정) */
     wClump: 0.8, clumpMinN: 15, clumpWidthTol: 0.5, clumpMissPen: 0.4,
     /* 애매하면 안 옮김 — 최고 깊이가 떨어진 차선보다 이만큼 나아야(점수) · 차선은 sepCm 넘게 떨어진 후보 */
-    marginMin: 0.25, sepCm: 1.2,
-    maxMoveCm: 5      // 가닥 점 이동 상한
+    marginMin: 0.6, sepCm: 1.2,          // (11-29e) 0.25 → 0.6 — 정확도 쪽
+    uniqFrac: 0.15,    // 특징이 맞는 깊이 후보가 이 비율(≈5개/33) 넘거나 두 군데 이상이면 유일하지 않음
+    minBaseDeg: 35,    // 짝짓기는 각도 차가 이보다 큰 사진끼리만(30°면 깊이 오차 ×2 · 45°면 ×1.4 — sin 반비례)
+    outCm: 1.0,        // 자기 카메라 쪽(바깥)으로는 이만큼까지만
+    minVotePts: 3,     // 가닥을 옮기려면 확신 있는 점이 이만큼
+    validate: true,    // 원본 대조 방식 검증 — 다른 사진 머리 영역 밖으로 더 나간 가닥은 되돌림
+    skinFacing: 0.3,   // ⑦ 살이 보이는 자리 — 그 사진 쪽을 이만큼 향한 두개골 밖 점만 판정
+    maxMoveCm: 5,     // 가닥 점 이동 상한
+    /* ⑥ 경계(visual hull) — 사용자: "그 바탕이 경계값 · 묶음머리 같은 돌출이 아니면 밖으로 나오는 가닥이 없어야"
+       · 어느 다른 사진에서든 사람 윤곽 밖(배경) = 빈 공간 → 그 점부터 끝까지 자름(가려짐과 무관하게 확실)
+       · 턱 아래(lowY×두피 세로반축 아래)는 다른 사진 중 하나라도 머리로 봐야 남김(짧은 머리 목 뒤 덩어리 · 옷을 머리로 읽은 뒤 사진) */
+    carve: true, carveMarginCm: 1.0, carveRun: 2, lowY: -0.45, minKeepPts: 3
   }, W.LIFT_DEPTH || {});
   D.stats = null;
 
@@ -78,7 +88,7 @@ var LIFT_DEPTH = (function () {
         if (sm && isFinite(sm.angle) && isFinite(sm.coherence)) { A[id] = -sm.angle; K[id] = sm.coherence; }   // 위가 +
       }
     }
-    var o = { angle: c.angle, R: c.R.slice(), cx: c.cx, s: c.s, sy: c.sy, crownY: c.crownY, cell: cell, gw: gw, gh: gh, M: M, A: A, K: K, ori: canOri, iw: c.iw, ih: c.ih };
+    var o = { smp: c.smp, pm: c.pm || null, pmW: c.pmW || 0, pmH: c.pmH || 0, angle: c.angle, R: c.R.slice(), cx: c.cx, s: c.s, sy: c.sy, crownY: c.crownY, cell: cell, gw: gw, gh: gh, M: M, A: A, K: K, ori: canOri, iw: c.iw, ih: c.ih };
     setR(o, o.R);
     return o;
   }
@@ -250,57 +260,61 @@ var LIFT_DEPTH = (function () {
     var ia2 = 1 / (E.a * E.a), ib2 = 1 / (E.b * E.b), ic2 = 1 / (E.c * E.c), sk2 = D.skullK * D.skullK;
     var sc = new Float32Array(K), smk = new Float32Array(K), usk = new Float32Array(K);
     
+    /* (11-29e) 사용자: "가닥맞춤은 애매함 기준을 정확도 높게 · 유일한 자리만 특징으로 · 검증은 원본대조로 · 바깥 경계·얼굴은 세그멘테이션 투표로"
+       곱슬 세트(진단 15:30): 가르마 칸 front 3876(곧은 머리 350) · 컬 조각 132~208 → 아무 깊이에나 우연히 맞아 점마다 앞뒤 5cm 무작위 이동 → 앞뒤 버섯 + 깊이 지그재그(가짜 컬) */
+    var outU = D.outCm / cm, uniqK = Math.max(1, Math.round(D.uniqFrac * K)), cosBase = Math.cos(D.minBaseDeg * Math.PI / 180);
+    var baseS = new Float32Array(K), vP = new Float32Array(K), vC = new Float32Array(K), vS = new Float32Array(K);
+    var hP = new Uint8Array(K), hC = new Uint8Array(K), hS = new Uint8Array(K), bad = new Uint8Array(K);
+    var yLowU = D.lowY * E.b;
+    var cmU0 = cm; cams.forEach(function (c) { c.bgR = Math.max(1, Math.round(D.carveMarginCm / (c.s * cmU0) * (c.pmW / c.iw || 1))); });
+    cams.forEach(function (c) { c.pairOK = {}; cams.forEach(function (b) { c.pairOK[b.angle] = (c.vx * b.vx + c.vy * b.vy + c.vz * b.vz) <= cosBase; }); });
+    st.uniq = { P: 0, C: 0, S: 0, notP: 0, notC: 0, notS: 0 }; st.noFeat = 0; st.emptyK = 0; st.outK = 0; st.votePts = 0; st.reverted = 0;
+    var before = D.validate ? overflow(strands, cams, byName, yTop, CY, E) : null;
+    var keepPts = D.validate ? new Array(strands.length) : null;
+    function uniqHits(h) {   // 맞는 후보가 한 덩어리(폭 ≤ 2·sepK)로만 · uniqK개 이하
+      var lo = -1, hi = -1, cnt = 0; for (var kk = 0; kk < K; kk++) if (h[kk] && !bad[kk]) { cnt++; if (lo < 0) lo = kk; hi = kk; }
+      return cnt > 0 && cnt <= uniqK && hi - lo <= 2 * sepK;
+    }
     for (var si = 0; si < strands.length; si++) {
       var s = strands[si], P = s && s.pts; if (!P || P.length < 2) continue;
       var ai = byName[s.srcAngle]; if (ai == null) { st.noSrc++; continue; }
-      var A = cams[ai], n = P.length, tb = new Float32Array(n), wc = new Float32Array(n), mPts = 0, ePts = 0;
+      var A = cams[ai], n = P.length, votes = [], mPts = 0, ePts = 0;
       for (var j = 0; j < n; j += D.stride) {
         var p = P[j], pa = P[Math.max(0, j - 1)], pb = P[Math.min(n - 1, j + 1)];
         var tx = pb.x - pa.x, ty = pb.y - pa.y, tz = pb.z - pa.z;
-        var bestK = 0, best = -1e9, U = 0;
-        /* 이 점이 자기 사진 A에서 독특한 자리인가 — 가르마(pA) · 컬 덩어리(wA cm) */
         proj(A, A.R, p.x, p.y - CY, p.z, yTop, CY, q2);
         var agx = (q2[0] / A.cell) | 0, agy = (q2[1] / A.cell) | 0, inA = q2[0] >= 0 && q2[1] >= 0 && agx < A.gw && agy < A.gh;
         var pA = inA && D.wPart > 0 ? partAt(A, agx, agy) : 0, wA = inA && D.wClump > 0 ? clumpAt(A, q2[0], q2[1]) : -1;
         var dA = Math.max(pA, wA > 0 ? 1 : 0); if (dA > 0) { st.dPts++; if (pA > 0) st.dPart++; if (wA > 0) st.dClump++; }
+        var U = 0;
         for (k = 0; k < K; k++) {
           var t = ts[k], px = p.x + t * A.vx, py = p.y + t * A.vy, pz = p.z + t * A.vz, wy = py - CY;
           var nx = px * ia2, ny = wy * ib2, nz = pz * ic2, nl = Math.hypot(nx, ny, nz) || 1;
-          var score = 0, used = 0, smt = 0, fsum = 0, fuse = 0;
-          for (var ci = 0; ci < cams.length; ci++) {
+          var score = 0, used = 0, sP = 0, uP = 0, sC = 0, uC = 0, sS = 0, uS = 0;
+          bad[k] = t > outU ? 1 : 0;                       // 바깥으로(자기 카메라 쪽) outCm 넘게는 안 감 — lift0가 이미 헐 겉면
+          if (bad[k]) st.outK++;
+          for (var ci = 0; ci < cams.length && !bad[k]; ci++) {
             if (ci === ai) continue;
             var c = cams[ci], R = c.R;
-            var face = (nx * c.vx + ny * c.vy + nz * c.vz) / nl;
-            var vis = (face - D.faceMin) / (D.faceFull - D.faceMin); if (vis <= 0) continue; if (vis > 1) vis = 1;
             var lx = R[0] * px + R[1] * wy + R[2] * pz, ly = R[3] * px + R[4] * wy + R[5] * pz;
             var ix = lx / c.s + c.cx, iy = c.crownY + (yTop - (ly + CY)) / c.sy;
+            if (emptyAt(c, px, wy, pz, ix, iy, nx, ny, nz, nl, E, yLowU)) { bad[k] = 1; st.emptyK++; break; }   // 세그멘테이션: 그 사진이 거기를 비었다고 봄
+            var face = (nx * c.vx + ny * c.vy + nz * c.vz) / nl;
+            var vis = (face - D.faceMin) / (D.faceFull - D.faceMin); if (vis <= 0) continue; if (vis > 1) vis = 1;
             var gx = (ix / c.cell) | 0, gy = (iy / c.cell) | 0, v;
             if (ix < 0 || iy < 0 || gx >= c.gw || gy >= c.gh || !c.M[gy * c.gw + gx]) v = -1;
             else {
               v = 1;
               var dlx = R[0] * tx + R[1] * ty + R[2] * tz, dly = R[3] * tx + R[4] * ty + R[5] * tz;
-              var ex = dlx / c.s, ey = dly / c.sy, el = Math.hypot(ex, ey);           // 화면(위 +)
-              if (c.ori && el > 1e-9) {
-                var id = gy * c.gw + gx, coh = c.K[id];
-                if (coh > 0) { var cs = Math.cos(c.A[id] - Math.atan2(ey, ex)); v += D.wOrient * coh * (2 * cs * cs - 1); }
-              }
-              /* 같은 가닥: 3×3 칸에서 B 가닥 점 중 가장 가까운 것 · 뿌리→끝 방향이 같아야 */
-              /* ④ 가르마는 가르마로 */
-              if (pA > 0) { var pb2 = partAt(c, gx, gy); v += D.wPart * pA * (2 * pb2 - 1); fsum += vis * pb2; fuse += vis; }
-              /* ⑤ 컬 덩어리는 컬 덩어리로(폭이 비슷해야) — B에 조각 지도가 있을 때만 */
-              if (wA > 0 && c.cl) {
-                var wB = clumpAt(c, ix, iy), cmatch = wB > 0 ? Math.exp(-Math.abs(Math.log(wA / wB)) / D.clumpWidthTol) : 0;
-                v += D.wClump * (wB > 0 ? cmatch : -D.clumpMissPen); fsum += vis * cmatch; fuse += vis;
-              }
-              if (useStrand && c.st && el > 1e-9 && (D.strandAll || dA > 0)) {
-                var S = c.st, bd = 1e18, bi = -1, xx, yy;
-                for (yy = Math.max(0, gy - 1); yy <= Math.min(c.gh - 1, gy + 1); yy++) for (xx = Math.max(0, gx - 1); xx <= Math.min(c.gw - 1, gx + 1); xx++) {
-                  var id2 = yy * c.gw + xx; if (!S.HAS[id2]) continue;
-                  var ddx = S.PX[id2] - ix, ddy = S.PY[id2] - iy, d2 = ddx * ddx + ddy * ddy; if (d2 < bd) { bd = d2; bi = id2; }
-                }
-                if (bi >= 0) {
-                  var sg = D.strandSigmaCells * c.cell, cpol = (S.TX[bi] * ex + S.TY[bi] * ey) / el;   // 둘 다 화면 위 + 관례 · 뿌리→끝
-                  if (cpol > 0) { var m = Math.exp(-bd / (sg * sg)) * cpol * (D.strandAll ? 1 : dA); v += D.wStrand * m; smt += vis * m; }
+              var ex = dlx / c.s, ey = dly / c.sy, el = Math.hypot(ex, ey);
+              if (c.ori && el > 1e-9) { var id = gy * c.gw + gx, coh = c.K[id]; if (coh > 0) { var cs = Math.cos(c.A[id] - Math.atan2(ey, ex)); v += D.wOrient * coh * (2 * cs * cs - 1); } }
+              if (A.pairOK[c.angle]) {                     // 각도 차가 minBaseDeg 넘는 사진만 짝짓기
+                if (pA > 0) { var pb2 = partAt(c, gx, gy); sP += vis * pA * (2 * pb2 - 1); uP += vis * (pb2 > 0.5 ? 1 : 0); }
+                if (wA > 0 && c.cl) { var wB = clumpAt(c, ix, iy), cm2 = wB > 0 ? Math.exp(-Math.abs(Math.log(wA / wB)) / D.clumpWidthTol) : 0; sC += vis * (wB > 0 ? cm2 : -D.clumpMissPen); uC += vis * (cm2 > 0.6 ? 1 : 0); }
+                if (useStrand && c.st && el > 1e-9 && (D.strandAll || dA > 0)) {
+                  var S = c.st, bd = 1e18, bi = -1, xx, yy;
+                  for (yy = Math.max(0, gy - 1); yy <= Math.min(c.gh - 1, gy + 1); yy++) for (xx = Math.max(0, gx - 1); xx <= Math.min(c.gw - 1, gx + 1); xx++) { var id2 = yy * c.gw + xx; if (!S.HAS[id2]) continue; var ddx = S.PX[id2] - ix, ddy = S.PY[id2] - iy, d2 = ddx * ddx + ddy * ddy; if (d2 < bd) { bd = d2; bi = id2; } }
+                  if (bi >= 0) { var sg = D.strandSigmaCells * c.cell, cpol = (S.TX[bi] * ex + S.TY[bi] * ey) / el; if (cpol > 0) { var m = Math.exp(-bd / (sg * sg)) * cpol; sS += vis * m; uS += vis * (m > 0.6 ? 1 : 0); } }
                 }
               }
             }
@@ -308,52 +322,145 @@ var LIFT_DEPTH = (function () {
           }
           if ((px * px) * ia2 + (wy * wy) * ib2 + (pz * pz) * ic2 < sk2) score -= D.wSkull;
           score -= D.wMove * Math.abs(t) * used;
-          sc[k] = score; usk[k] = used; smk[k] = smt; fk[k] = fsum; fu[k] = fuse; if (used > U) U = used;
-          if (score > best) { best = score; bestK = k; }
+          baseS[k] = score; vP[k] = sP; vC[k] = sC; vS[k] = sS; hP[k] = uP >= 0.5 ? 1 : 0; hC[k] = uC >= 0.5 ? 1 : 0; hS[k] = uS >= 0.5 ? 1 : 0;
+          usk[k] = used; if (used > U) U = used;
         }
-        /* 포물선 보간 — 후보 간격보다 촘촘하게 */
+        if (U <= 0.2) continue;
+        /* 유일한 자리만 특징으로 — 맞는 깊이가 여러 곳이면 그 특징은 이 점에서 안 씀 */
+        var okP = pA > 0 && uniqHits(hP), okC = wA > 0 && uniqHits(hC), okS = useStrand && dA > 0 && uniqHits(hS);
+        if (pA > 0) { if (okP) st.uniq.P++; else st.uniq.notP++; }
+        if (wA > 0) { if (okC) st.uniq.C++; else st.uniq.notC++; }
+        if (useStrand && dA > 0) { if (okS) st.uniq.S++; else st.uniq.notS++; }
+        if (!okP && !okC && !okS) { st.noFeat++; continue; }   // 머리 영역·결만으로는 안 옮김
+        var best = -1e9, bestK = -1;
+        for (k = 0; k < K; k++) { if (bad[k]) { sc[k] = -1e9; continue; } sc[k] = baseS[k] + (okP ? D.wPart * vP[k] : 0) + (okC ? D.wClump * vC[k] : 0) + (okS ? D.wStrand * vS[k] : 0); if (sc[k] > best) { best = sc[k]; bestK = k; } }
+        if (bestK < 0) continue;
         var tBest = ts[bestK];
-        if (bestK > 0 && bestK < K - 1) { var y0 = sc[bestK - 1], y1 = sc[bestK], y2 = sc[bestK + 1], den = y0 - 2 * y1 + y2; if (den < -1e-9) tBest += Math.max(-0.5, Math.min(0.5, 0.5 * (y0 - y2) / den)) * dt; }
-        /* 애매하면 안 옮김 — sepK 넘게 떨어진 차선과의 차가 믿음 무게 */
-        var second = -1e9; for (k = 0; k < K; k++) if (Math.abs(k - bestK) > sepK && sc[k] > second) second = sc[k];
+        if (bestK > 0 && bestK < K - 1 && !bad[bestK - 1] && !bad[bestK + 1]) { var y0 = sc[bestK - 1], y1 = sc[bestK], y2 = sc[bestK + 1], den = y0 - 2 * y1 + y2; if (den < -1e-9) tBest += Math.max(-0.5, Math.min(0.5, 0.5 * (y0 - y2) / den)) * dt; }
+        var second = -1e9; for (k = 0; k < K; k++) if (!bad[k] && Math.abs(k - bestK) > sepK && sc[k] > second) second = sc[k];
         var margin = best - second;
-        if (U > 0.2 && margin < D.marginMin) { st.amb++; tb[j] = 0; wc[j] = 0; }
-        else { tb[j] = tBest; wc[j] = U > 0.2 ? Math.max(0, margin) : 0; }
-        /* 기준선 — 독특한 점의 특징 일치: 안 옮겼을 때(t=0) · 고른 깊이 · 아무 깊이 */
-        if (dA > 0 && fu[k0] > 0 && fu[bestK] > 0) {
-          rnd = (rnd * 1103515245 + 12345) & 0x7fffffff; var kr = rnd % K;
-          st.f0 += fk[k0] / fu[k0]; st.fB += fk[bestK] / fu[bestK]; st.fR += fu[kr] > 0 ? fk[kr] / fu[kr] : 0; st.fN++;
-        }
-        if (U > 0.2) { ePts++; if (usk[bestK] > 0 && smk[bestK] / usk[bestK] > 0.5) mPts++; }
+        if (margin < D.marginMin) { st.amb++; continue; }
+        votes.push(tBest, Math.min(3, margin)); st.votePts++;
+        ePts++; if ((okP && hP[bestK]) || (okC && hC[bestK]) || (okS && hS[bestK])) mPts++;
       }
       st.evalPts += ePts; st.matchPts += mPts; if (ePts && mPts >= 0.3 * ePts) st.matchStrands++;
-      if (D.stride > 1) for (j = 0; j < n; j++) if (j % D.stride) { var j0 = j - j % D.stride, j1 = Math.min(n - 1, j0 + D.stride); if (j1 % D.stride) j1 = j0; var f = j1 > j0 ? (j - j0) / (j1 - j0) : 0; tb[j] = tb[j0] * (1 - f) + tb[j1] * f; wc[j] = wc[j0] * (1 - f) + wc[j1] * f; }
-      var wsum = 0; for (j = 0; j < n; j++) wsum += wc[j];
-      if (wsum < D.minConfFrac * n) { st.skipped++; continue; }
-      var r = Math.min(D.smoothR, (n - 1) >> 1), tt = tb, w0 = new Float32Array(n);
-      for (j = 0; j < n; j++) w0[j] = wc[j] + 1e-3;
-      for (var pass = 0; pass < 2; pass++) {
-        var nt = new Float32Array(n);
-        for (j = 0; j < n; j++) { var a = 0, b = 0; for (var q = Math.max(0, j - r); q <= Math.min(n - 1, j + r); q++) { a += tt[q] * w0[q]; b += w0[q]; } nt[j] = b > 0 ? a / b : tt[j]; }
-        tt = nt;
-      }
+      /* 가닥마다 이동량 하나 — 표의 가중 중앙값(점마다 다르게 옮기면 깊이 지그재그 = 가짜 컬) */
+      if (votes.length / 2 < D.minVotePts) { st.skipped++; continue; }
+      var idx = []; for (var vi = 0; vi < votes.length; vi += 2) idx.push(vi);
+      idx.sort(function (a2, b2) { return votes[a2] - votes[b2]; });
+      var wt = 0; idx.forEach(function (vi2) { wt += votes[vi2 + 1]; });
+      var acc2 = 0, dd = 0; for (var ii = 0; ii < idx.length; ii++) { acc2 += votes[idx[ii] + 1]; if (acc2 >= wt / 2) { dd = votes[idx[ii]]; break; } }
+      if (dd > outU) dd = outU; if (dd < -capU) { dd = -capU; st.capped++; }
+      if (keepPts) keepPts[si] = P;
       var np = new Array(n);
-      for (j = 0; j < n; j++) {
-        var o = P[j], dd = tt[j];
-        if (dd > capU) { dd = capU; st.capped++; } else if (dd < -capU) { dd = -capU; st.capped++; }
-        tt[j] = dd;
-        np[j] = Object.assign({}, o, { x: o.x + dd * A.vx, y: o.y + dd * A.vy, z: o.z + dd * A.vz });
-        var ad = Math.abs(dd) * cm; st.sumAbs += ad; if (ad > st.maxAbs) st.maxAbs = ad; st.pts++;
-      }
+      for (j = 0; j < n; j++) { var o = P[j]; np[j] = Object.assign({}, o, { x: o.x + dd * A.vx, y: o.y + dd * A.vy, z: o.z + dd * A.vz }); }
       s.pts = np; st.moved++;
+      var ad = Math.abs(dd) * cm; st.sumAbs += ad * n; st.pts += n; if (ad > st.maxAbs) st.maxAbs = ad;
       var pv = st.perView[s.srcAngle] || (st.perView[s.srcAngle] = { moved: 0, sum: 0, n: 0 });
-      pv.moved++; for (j = 0; j < n; j++) { pv.sum += tt[j] * cm; pv.n++; }
+      pv.moved++; pv.sum += dd * cm; pv.n++;
     }
+    /* 검증(원본 대조 방식) — 옮긴 가닥이 자기 말고 다른 사진 머리 영역 밖으로 더 나가면 되돌림 */
+    if (keepPts) {
+      for (si = 0; si < strands.length; si++) {
+        if (!keepPts[si] || !strands[si]) continue;
+        var s2 = strands[si], a0 = byName[s2.srcAngle];
+        if (outCount(keepPts[si], cams, a0, yTop, CY, E) < outCount(s2.pts, cams, a0, yTop, CY, E)) { s2.pts = keepPts[si]; st.reverted++; st.moved--; }
+      }
+      st.before = before; st.after = overflow(strands, cams, byName, yTop, CY, E);
+    }
+    /* ⑥ 경계로 깎기 — 옮긴 뒤 모든 가닥 */
+    if (D.carve) { var tc = performance.now(); try { carve(strands, cams, byName, yTop, CY, E, st); } catch (eC) { console.warn(TAG + ' 경계 깎기 실패', eC); } st.carveMs = Math.round(performance.now() - tc); }
     cams.forEach(function (c) { c.st = null; c.part = null; c.cl = null; });
     st.ms = Math.round(performance.now() - t0);
     D.stats = st;
     D.lines().forEach(function (l) { console.log(l); });
     return strands;
+  }
+
+  function bgAt(c, ix, iy) {   // 사람 윤곽 밖(배경)인가 · 둘레 carveMarginCm 안이 모두 배경이어야(카메라 오차·가장자리 잡음)
+    if (!c.pm) return false;
+    var kx = c.pmW / c.iw, ky = c.pmH / c.ih, mx = Math.floor(ix * kx), my = Math.floor(iy * ky), r = c.bgR;
+    if (mx < r || my < r || mx >= c.pmW - r || my >= c.pmH - r) return false;
+    for (var yy = my - r; yy <= my + r; yy++) for (var xx = mx - r; xx <= mx + r; xx++) if (c.pm[yy * c.pmW + xx] === 1) return false;
+    return true;
+  }
+  /* 세그멘테이션 빈 공간 — 'bg': 사람 윤곽 밖 · 'skin': 사람인데 머리 아님(얼굴·귀·목 살이 보임) + 두개골 밖 + 그 사진 쪽을 향함
+     = 거기 머리가 있었다면 그 살을 가렸어야 함(얼굴 보임 규칙 ⑦ · 앞머리가 이마 앞에 뜨는 것) */
+  function emptyAt(c, px, wy, pz, ix, iy, nx, ny, nz, nl, E, yLowU) {
+    if (ix < 0 || iy < 0 || ix >= c.iw || iy >= c.ih) return '';
+    if (bgAt(c, ix, iy)) return 'bg';
+    if (!c.pm || wy < yLowU) return '';
+    if ((px * px) / (E.a * E.a) + (wy * wy) / (E.b * E.b) + (pz * pz) / (E.c * E.c) < 1.02) return '';
+    if ((nx * c.vx + ny * c.vy + nz * c.vz) / nl < D.skinFacing) return '';
+    var kx = c.pmW / c.iw, ky = c.pmH / c.ih, mx = Math.floor(ix * kx), my = Math.floor(iy * ky);
+    if (mx < 0 || my < 0 || mx >= c.pmW || my >= c.pmH || c.pm[my * c.pmW + mx] !== 1) return '';
+    var r = c.bgR / kx;   // 같은 여유(1cm)를 사진 px로 — 둘레 네 점까지 머리 아님이어야
+    if (c.smp.at(ix, iy) > 0 || c.smp.at(ix - r, iy) > 0 || c.smp.at(ix + r, iy) > 0 || c.smp.at(ix, iy - r) > 0 || c.smp.at(ix, iy + r) > 0) return '';
+    return 'skin';
+  }
+  function outCount(P, cams, ai, yTop, CY, E) {   // 가닥 점이 다른 사진(그 사진을 향한 점만) 머리 영역 밖에 떨어진 수
+    var q = [0, 0], n = 0, ia2 = 1 / (E.a * E.a), ib2 = 1 / (E.b * E.b), ic2 = 1 / (E.c * E.c);
+    for (var j = 0; j < P.length; j += 2) {
+      var p = P[j], wy = p.y - CY, nx = p.x * ia2, ny = wy * ib2, nz = p.z * ic2, nl = Math.hypot(nx, ny, nz) || 1;
+      for (var ci = 0; ci < cams.length; ci++) {
+        if (ci === ai) continue; var c = cams[ci];
+        if ((nx * c.vx + ny * c.vy + nz * c.vz) / nl < 0.15) continue;
+        proj(c, c.R, p.x, wy, p.z, yTop, CY, q);
+        var gx = (q[0] / c.cell) | 0, gy = (q[1] / c.cell) | 0;
+        if (q[0] < 0 || q[1] < 0 || gx >= c.gw || gy >= c.gh || !c.M[gy * c.gw + gx]) n++;
+      }
+    }
+    return n;
+  }
+  function overflow(strands, cams, byName, yTop, CY, E) {   // 사진별 넘침 % — 원본 대조처럼(다른 사진에서 온 가닥 · 그 사진을 향한 점)
+    var q = [0, 0], out = {}, ia2 = 1 / (E.a * E.a), ib2 = 1 / (E.b * E.b), ic2 = 1 / (E.c * E.c);
+    cams.forEach(function (c) { out[c.angle] = [0, 0]; });
+    for (var si = 0; si < strands.length; si += 3) {
+      var s = strands[si], P = s && s.pts; if (!P) continue; var ai = byName[s.srcAngle];
+      for (var j = 0; j < P.length; j += 3) {
+        var p = P[j], wy = p.y - CY, nx = p.x * ia2, ny = wy * ib2, nz = p.z * ic2, nl = Math.hypot(nx, ny, nz) || 1;
+        for (var ci = 0; ci < cams.length; ci++) {
+          if (ci === ai) continue; var c = cams[ci];
+          if ((nx * c.vx + ny * c.vy + nz * c.vz) / nl < 0.15) continue;
+          proj(c, c.R, p.x, wy, p.z, yTop, CY, q);
+          var gx = (q[0] / c.cell) | 0, gy = (q[1] / c.cell) | 0, o = out[c.angle]; o[1]++;
+          if (q[0] < 0 || q[1] < 0 || gx >= c.gw || gy >= c.gh || !c.M[gy * c.gw + gx]) o[0]++;
+        }
+      }
+    }
+    var r = {}; Object.keys(out).forEach(function (k) { r[k] = out[k][1] ? 100 * out[k][0] / out[k][1] : 0; }); return r;
+  }
+  function carve(strands, cams, byName, yTop, CY, E, st) {
+    var cmU = 19; try { cmU = modelCmPerUnit() || 19; } catch (e) {}
+    cams.forEach(function (c) { c.bgR = Math.max(1, Math.round(D.carveMarginCm / (c.s * cmU) * (c.pmW / c.iw))); });   // 1cm = 몇 마스크 px
+    var q = [0, 0], yLow = D.lowY * E.b, cutS = 0, dropS = 0, cutP = 0, why = { bg: 0, low: 0, skin: 0 }, per = {};
+    for (var si = 0; si < strands.length; si++) {
+      var s = strands[si], P = s && s.pts; if (!P || P.length < 2) continue;
+      var ai = byName[s.srcAngle], cutAt = -1, reason = '', run = 0, runStart = -1, runWhy = '', runV = '';
+      for (var j = 1; j < P.length && cutAt < 0; j++) {
+        var p = P[j], wy = p.y - CY, low = wy < yLow, inImg = 0, hairV = 0, bgV = '', emptyV = 0;
+        var nx = p.x / (E.a * E.a), ny = wy / (E.b * E.b), nz = p.z / (E.c * E.c), nl = Math.hypot(nx, ny, nz) || 1;
+        for (var ci = 0; ci < cams.length; ci++) {
+          if (ci === ai) continue;
+          var c = cams[ci];
+          proj(c, c.R, p.x, wy, p.z, yTop, CY, q);
+          if (q[0] < 0 || q[1] < 0 || q[0] >= c.iw || q[1] >= c.ih) continue;
+          inImg++;
+          var em = emptyAt(c, p.x, wy, p.z, q[0], q[1], nx, ny, nz, nl, E, yLow);
+          if (em) { emptyV++; if (em === 'bg') bgV = bgV || c.angle; continue; }
+          if ((nx * c.vx + ny * c.vy + nz * c.vz) / nl > D.faceMin && c.smp.at(q[0], q[1]) > 0) hairV++;   // 그 자리를 앞쪽에서 보고 머리라고 한 표
+        }
+        /* 투표: 비었다는 표가 머리라는 표 이상이면 빈 공간 */
+        var bad = (emptyV > 0 && emptyV >= hairV) ? (bgV ? 'bg' : 'skin') : (low && inImg > 0 && hairV === 0 ? 'low' : '');
+        if (bad) { if (!run) { runStart = j; runWhy = bad; runV = bgV; } run++; if (run >= D.carveRun) { cutAt = runStart; reason = runWhy; if (runV) per[runV] = (per[runV] || 0) + 1; } }
+        else run = 0;
+      }
+      if (cutAt < 0) continue;
+      why[reason]++; cutP += P.length - cutAt;
+      if (cutAt < D.minKeepPts) { strands[si] = null; dropS++; } else { s.pts = P.slice(0, cutAt); cutS++; }
+    }
+    if (dropS) { var k = 0; for (var i = 0; i < strands.length; i++) if (strands[i]) strands[k++] = strands[i]; strands.length = k; }
+    st.carve = { cut: cutS, drop: dropS, pts: cutP, bg: why.bg, low: why.low, skin: why.skin, per: per };
   }
 
   D.apply = function (strands, probe, yTop, CY, viewCal) { try { return apply(strands, probe, yTop, CY, viewCal); } catch (e) { console.warn(TAG + ' 실패 — lift0 그대로', e); return strands; } };
@@ -369,8 +476,10 @@ var LIFT_DEPTH = (function () {
     L.push('  ② 같은 가닥 찾기' + (D.wStrand > 0 ? ' — 고른 깊이에서 다른 사진 가닥과 같은 방향으로 겹친 점 ' + (s.evalPts ? Math.round(100 * s.matchPts / s.evalPts) : 0) + '% (' + s.matchPts + '/' + s.evalPts + ') · 짝 찾은 가닥(점 30% 이상) ' + s.matchStrands + ' · 무게 ' + D.wStrand + ' (끄기 LIFT_DEPTH.wStrand=0)' : ' 꺼짐'));
     L.push('  ④ 가르마·가마' + (D.wPart > 0 ? ' — 칸 ' + Object.keys(s.partCells || {}).map(function (k) { return k + ' ' + s.partCells[k]; }).join(' · ') + ' · 이 자리 점 ' + (s.dPart || 0) + ' (끄기 LIFT_DEPTH.wPart=0)' : ' 꺼짐'));
     L.push('  ⑤ 컬 덩어리' + (D.wClump > 0 ? ' — 조각 지도 ' + ((s.clumpViews && s.clumpViews.length) ? s.clumpViews.join(' · ') : '없음(곧은 머리이거나 ' + D.clumpMinN + '개 미만)') + ' · 이 자리 점 ' + (s.dClump || 0) + ' (끄기 LIFT_DEPTH.wClump=0)' : ' 꺼짐'));
-    L.push('  기준선(독특한 점 ' + (s.fN || 0) + '개의 특징 일치 · 높을수록 맞음) — 안 옮김 ' + (s.fN ? Math.round(100 * s.f0 / s.fN) : '-') + '% · 아무 깊이 ' + (s.fN ? Math.round(100 * s.fR / s.fN) : '-') + '% · 고른 깊이 ' + (s.fN ? Math.round(100 * s.fB / s.fN) : '-') + '%  ← 고른 깊이가 둘보다 확실히 높아야 제 역할');
-    L.push('  애매해서 안 옮긴 점 ' + (s.amb || 0) + ' (차선과 차 < ' + D.marginMin + ' · 차선은 ' + D.sepCm + 'cm 밖) · 상한 ' + D.maxMoveCm + 'cm에 걸린 점 ' + (s.capped || 0));
+    if (s.uniq) L.push('  유일한 자리만 특징으로 — 가르마 ' + s.uniq.P + '/' + (s.uniq.P + s.uniq.notP) + ' · 컬 덩어리 ' + s.uniq.C + '/' + (s.uniq.C + s.uniq.notC) + ' · 같은 가닥 ' + s.uniq.S + '/' + (s.uniq.S + s.uniq.notS) + ' (맞는 깊이가 여러 곳이면 버림 · 짝짓기는 각도 차 ' + D.minBaseDeg + '° 넘는 사진끼리) · 특징 없어 안 옮긴 점 ' + (s.noFeat || 0) + ' · 애매해서(차 < ' + D.marginMin + ') ' + (s.amb || 0) + ' · 표 낸 점 ' + (s.votePts || 0));
+    L.push('  세그멘테이션으로 뺀 깊이 후보 ' + (s.emptyK || 0) + '(배경·살 보임) · 바깥 ' + D.outCm + 'cm 넘어 뺀 후보 ' + (s.outK || 0) + ' · 가닥마다 이동량 하나(가중 중앙값) · 뒤로 ' + D.maxMoveCm + 'cm 상한 걸린 가닥 ' + (s.capped || 0));
+    if (s.before) L.push('  검증(원본 대조 방식 · 다른 사진 머리 영역 밖 %) — ' + Object.keys(s.before).map(function (k) { return k + ' ' + s.before[k].toFixed(1) + '→' + s.after[k].toFixed(1); }).join(' · ') + ' · 더 나가서 되돌린 가닥 ' + (s.reverted || 0) + ' (끄기 LIFT_DEPTH.validate=false)');
+    if (s.carve) L.push('  ⑥ 경계(visual hull)로 깎기 — 자른 가닥 ' + s.carve.cut + ' · 통째로 뺀 가닥 ' + s.carve.drop + ' · 지운 점 ' + s.carve.pts + ' · 이유: 다른 사진에서 배경 ' + s.carve.bg + '(' + Object.keys(s.carve.per).map(function (k) { return k + ' ' + s.carve.per[k]; }).join(' · ') + ') / 살이 보이는 자리 앞(얼굴·귀) ' + s.carve.skin + ' / 턱 아래인데 어느 사진도 머리로 안 봄 ' + s.carve.low + ' · ' + (s.carveMs || 0) + 'ms (끄기 LIFT_DEPTH.carve=false · 턱 아래 규칙만 LIFT_DEPTH.lowY=-9)');
     return L;
   };
   console.log(TAG + ' 설치 — ① yaw 맞춤 기본 꺼짐(PnP 그대로) → ② 자기 사진 시선 따라 앞뒤로만 옮기며 다른 사진의 머리 영역·결·같은 가닥에 맞춤 · 끄기 LIFT_DEPTH.on=false');
