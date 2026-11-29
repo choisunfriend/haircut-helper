@@ -1,3 +1,5 @@
+/* (2026-11-29) lift0 캡처 가닥 배수 — 11k → 약 30k(예전 다시 기르기 모델 STRAND_BUDGET.total과 같은 수준) */
+var LIFT_DENSITY = Object.assign({ mul: 2.7 }, (typeof window !== 'undefined' && window.LIFT_DENSITY) || {});
 /* (2026-11-03) 읽은 가닥 모양 그대로 3D까지 — 사용자: "다 끈 상태로 만들어주고, 웨이브와 컬이 살아나는지 보고, 이상하면 하나씩 켜볼께"
  *  웨이브·고리를 펴던 네 곳을 기본으로 끔. 예전대로 켜기(주소창):
  *   ?r3div=N   예전 간격을 N등분해서 올림(기본 3 ≈ 0.4cm · 5 ≈ 0.25cm · 1 = 예전)
@@ -74,6 +76,12 @@ function drawHairStrands(ctx, fit, scalpY, hairEndY, maskW, maskH, hairCanvas, o
   // 아래 drawStrandLayer 호출부가 이 값을 그대로 쓴다(예전 하드코딩 값과 동일).
   const LOOK_ROLES = hairStrandRoles(fit.dw, volume, thickness);
   const [L_ROOT, L_SECTION, L_MID, L_FINE] = LOOK_ROLES;
+  /* (2026-11-29) lift0 가닥 수 — 3D로 올릴 캡처(capturePaths)에서만 레이어별 개수를 LIFT_DENSITY.mul배.
+     다시 기르기를 껐으므로 완성본 가닥 수 = lift0 가닥 수. 화면 2D 폴백 렌더는 그대로.
+     바꾸기: LIFT_DENSITY.mul = 3 후 사진 다시 분석 */
+  if(capturePaths && typeof LIFT_DENSITY !== 'undefined' && LIFT_DENSITY.mul > 0 && LIFT_DENSITY.mul !== 1){
+    for(const r of LOOK_ROLES) r.n *= LIFT_DENSITY.mul;
+  }
 
   // 길이 슬라이더가 높을 때(특히 정면 프론트) 가닥이 이마 라인을 넘어
   // 눈·안경·턱까지 뚫고 내려가는 과확장을 막기 위한 상한.
