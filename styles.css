@@ -199,6 +199,14 @@ main{flex:1;position:relative;overflow:hidden;}
 .style-card .name{font-size:13px;font-weight:600;}
 .style-card .tags{font-size:10px;color:var(--text-muted);font-family:'JetBrains Mono',monospace;}
 .style-footer{display:flex;padding:10px 14px 14px;gap:8px;flex-shrink:0;}
+/* (2026-11-29) 폰에서 버튼 5개가 넘쳐 '조정하기'가 화면 밖으로 밀리던 것 — 작게 줄이고 조정하기는 항상 보이게 */
+.style-footer .btn{min-width:0;flex:1 1 0 !important;padding:8px 4px;font-size:12px;line-height:1.2;white-space:normal;word-break:keep-all;}
+.style-footer #toAdjustBtn{flex:1.6 1 0 !important;font-size:13px;}
+@media (max-width:520px){
+  .style-footer{gap:5px;padding:8px 8px 10px;}
+  .style-footer .btn{padding:7px 2px;font-size:11px;border-radius:10px;}
+  .style-footer #toAdjustBtn{font-size:12px;}
+}
 
 /* ── SCREEN 3: ADJUST ── */
 #screen-adjust{overflow:hidden;}
