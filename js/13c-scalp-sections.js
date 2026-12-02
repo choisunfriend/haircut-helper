@@ -1384,6 +1384,119 @@ function hairTopYOf(maskInf){
   return out;
 }
 
+/* ══════════════════════════════════════════════════════════════════
+   [헐 전용 머리 맞춤] (2026-12-02) 두상은 두상끼리, 헤어는 헤어끼리
+   ─────────────────────────────────────────────────────────────────
+   사용자: "두상끼리는 맞춰서 얼굴을 생성하면 되고, 헤어끼리 정밀하게 맞춰줘야 헤어헐이 제대로 생성되니까."
+   예전: 헐 관측(높이별 반폭 E)이 얼굴 기준 카메라(viewCal)를 그대로 씀 → 사진끼리 수 mm~1cm
+     어긋나면 같은 높이 칸에 서로 다른 높이의 머리가 섞여 W·D가 튐(가시).
+   지금: 얼굴 기준 카메라에서 출발해 <b>헐에만 쓰는 사본</b>(hullViews)의 가운데(cx)·정수리(crownY)를
+     ±maxCm 안에서 옮겨, 사진들 머리 영역끼리 가장 잘 맞는 자리로(13b p2pCheck와 같은 깎기·설명 비율).
+     · 각도·축척은 안 건드림 · 기준 사진(정면, 없으면 뒤)은 안 옮김
+     · viewCal·가닥 배치·얼굴은 예전 카메라 그대로 — 헐 계산(1단계 관측)만 바뀜
+     · 중립 3D를 다시 만들지 않음(마스크끼리만) — 11/01에 viewalign을 끈 이유(3~6초) 피함
+   끄기: HULL_ALIGN.on=false 또는 ?hullalign=0
+   ══════════════════════════════════════════════════════════════════ */
+var HULL_ALIGN = (typeof window !== 'undefined' && window.HULL_ALIGN) || {
+  on: !(typeof location !== 'undefined' && /[?&]hullalign=0\b/.test(location.search)),
+  maxCm: 2,        // 옮기는 범위(가로·세로 각각)
+  step: 0.05,      // 3D 칸 크기(모델 단위) — 13b p2p는 0.03, 여기는 후보마다 다시 깎아 조금 굵게
+  tolCm: 0.6,      // 마스크 판정 여유(13b p2pTolCm과 같음)
+  minGain: 0.004,  // 이만큼 안 좋아지면 안 옮김(REGROW.photoAlignMinGain과 같음)
+  last: null,
+};
+function hullAlignViews(views, names, yTop, CY, Eh){
+  const out = {}; names.forEach(n=>{ out[n] = views[n]; });
+  const H = HULL_ALIGN; H.last = null;
+  if(!H.on || names.length < 2 || !Eh || typeof getViewMaskSampler !== 'function') return out;
+  const t0 = Date.now();
+  let cm = 19; try{ cm = modelCmPerUnit() || 19; }catch(e){}
+  const cams = [];
+  names.forEach(n=>{
+    const v = views[n], smp = getViewMaskSampler(n);
+    if(!v || !v.Rb || !smp || !v.maskInf) return;
+    cams.push({ name:n, R:v.Rb, s:v.s, sy:v.sy, cx0:v.cx, cy0:v.crownY, cx:v.cx, crownY:v.crownY,
+                smp, iw:v.maskInf.w, ih:v.maskInf.h, tol: Math.max(1, H.tolCm / (v.s * cm)) });
+  });
+  if(cams.length < 2) return out;
+  // 3D 칸 — 두피 안쪽(0.85배 타원)은 머리카락이 아니므로 처음부터 뺌
+  const P = [];
+  for(let x=-0.8; x<=0.8; x+=H.step) for(let y=-0.6; y<=yTop-CY+0.05; y+=H.step) for(let z=-0.95; z<=0.75; z+=H.step){
+    const q = (x/(Eh.a*0.85))**2 + (y/(Eh.b*0.85))**2 + (z/(Eh.c*0.85))**2;
+    if(q > 1) P.push(x, y, z);
+  }
+  const N = P.length / 3;
+  // 두상에 가려 판정 못 하는 칸(13b p2p hidden과 같은 식) — 카메라 방향만 쓰므로 cx·crownY를 옮겨도 안 변함
+  function hitE(f, x, y, z, ex, ey, ez, ra, rb, rc){
+    const ox=(x-ex)/ra, oy=(y-ey)/rb, oz=(z-ez)/rc, dX=f[0]/ra, dY=f[1]/rb, dZ=f[2]/rc;
+    const A2=dX*dX+dY*dY+dZ*dZ, B2=2*(ox*dX+oy*dY+oz*dZ), C2=ox*ox+oy*oy+oz*oz-1, D=B2*B2-4*A2*C2;
+    if(!(D > 0) || !((-B2 + Math.sqrt(D)) / (2*A2) > 0.01)) return false;
+    return !(C2 <= 0 && f[0]*(x-ex)+f[1]*(y-ey)+f[2]*(z-ez) >= 0);
+  }
+  cams.forEach(c=>{
+    const f = [c.R[6], c.R[7], c.R[8]], hid = new Uint8Array(N);
+    for(let i=0; i<N; i++){ const x=P[3*i], y=P[3*i+1], z=P[3*i+2];
+      hid[i] = (hitE(f,x,y,z,0,0,0,Eh.a*0.85,Eh.b*0.85,Eh.c*0.85) || hitE(f,x,y,z,0,-0.32,0.05,Eh.a*0.8,0.32,Eh.c*0.85)) ? 1 : 0; }
+    c.hid = hid; c.ok = new Uint8Array(N);
+  });
+  const uv = (c, i, o)=>{ const x=P[3*i], y=P[3*i+1], z=P[3*i+2];
+    o[0] = (c.R[0]*x + c.R[1]*y + c.R[2]*z) / c.s + c.cx;
+    o[1] = c.crownY + (yTop - ((c.R[3]*x + c.R[4]*y + c.R[5]*z) + CY)) / c.sy; };
+  const o = [0,0];
+  function carve(c){                                   // 이 사진이 이 칸을 머리(또는 기권)라고 하나
+    const r = c.tol, ok = c.ok;
+    for(let i=0; i<N; i++){
+      if(c.hid[i]){ ok[i] = 1; continue; }
+      uv(c, i, o); const ix=o[0], iy=o[1];
+      if(ix < 0 || iy < 0 || ix >= c.iw || iy >= c.ih){ ok[i] = 1; continue; }
+      ok[i] = (c.smp.at(ix,iy) > 0 || c.smp.at(ix+r,iy) > 0 || c.smp.at(ix-r,iy) > 0 || c.smp.at(ix,iy+r) > 0 || c.smp.at(ix,iy-r) > 0) ? 1 : 0;
+    }
+  }
+  function cover(c, keep){                             // 그 사진 머리 영역 중 덩어리가 비춘 비율
+    const cols = 80, cell = c.iw / cols, gw = cols, gh = Math.ceil(c.ih / cell), Hm = new Uint8Array(gw*gh);
+    const rad = Math.max(1, Math.ceil(H.step / (c.s * cell)));
+    for(let i=0; i<N; i++){ if(!keep[i]) continue; uv(c, i, o);
+      const gx = Math.floor(o[0]/cell), gy = Math.floor(o[1]/cell);
+      for(let dy=-rad; dy<=rad; dy++) for(let dx=-rad; dx<=rad; dx++){ const X=gx+dx, Y=gy+dy; if(X>=0 && Y>=0 && X<gw && Y<gh) Hm[Y*gw+X] = 1; } }
+    let nM = 0, miss = 0;
+    for(let y=0; y<gh; y++) for(let x=0; x<gw; x++) if(c.smp.at((x+0.5)*cell, (y+0.5)*cell) > 0){ nM++; if(!Hm[y*gw+x]) miss++; }
+    return nM ? 1 - miss/nM : 1;
+  }
+  const keep = new Uint8Array(N);
+  function score(){
+    for(let i=0; i<N; i++){ let k = 1; for(let j=0; j<cams.length; j++) if(!cams[j].ok[i]){ k = 0; break; } keep[i] = k; }
+    let s = 0; cams.forEach(c=>{ s += cover(c, keep); }); return s / cams.length;
+  }
+  cams.forEach(carve);
+  const before = score(); let base = before;
+  let refI = cams.findIndex(c=>c.name === 'front'); if(refI < 0) refI = cams.findIndex(c=>c.name === 'back');
+  const maxC = Math.max(0, +H.maxCm || 0), moved = [];
+  for(let i=0; i<cams.length; i++){
+    if(i === refI) continue;
+    const c = cams[i], pxPerCm = 1 / Math.max(1e-9, c.s * cm), pyPerCm = 1 / Math.max(1e-9, c.sy * cm);
+    let best = { v: base, dx: 0, dy: 0 };
+    const tryAt = (dxc, dyc)=>{
+      if(Math.abs(dxc) > maxC + 1e-9 || Math.abs(dyc) > maxC + 1e-9) return;
+      c.cx = c.cx0 + dxc*pxPerCm; c.crownY = c.cy0 + dyc*pyPerCm; carve(c);
+      const v = score(); if(v > best.v + 1e-6) best = { v, dx: dxc, dy: dyc };
+    };
+    const st1 = Math.max(0.5, maxC/2);
+    for(let a1=-maxC; a1<=maxC+1e-9; a1+=st1) for(let b1=-maxC; b1<=maxC+1e-9; b1+=st1) if(a1 || b1) tryAt(a1, b1);
+    const bx = best.dx, by = best.dy;
+    for(let a1=-0.5; a1<=0.5; a1+=0.5) for(let b1=-0.5; b1<=0.5; b1+=0.5) if(a1 || b1) tryAt(bx+a1, by+b1);
+    if(best.v - base >= H.minGain){ c.dxCm = best.dx; c.dyCm = best.dy; base = best.v; moved.push(c.name + ' 가로 ' + best.dx.toFixed(1) + 'cm · 세로 ' + best.dy.toFixed(1) + 'cm'); }
+    else { c.dxCm = 0; c.dyCm = 0; }
+    c.cx = c.cx0 + c.dxCm*pxPerCm; c.crownY = c.cy0 + c.dyCm*pyPerCm; carve(c);
+  }
+  cams.forEach(c=>{ if(c.dxCm || c.dyCm) out[c.name] = Object.assign({}, views[c.name], { cx: c.cx, crownY: c.crownY }); });
+  H.last = { before, after: base, moved, ref: refI >= 0 ? cams[refI].name : '-', voxels: N, ms: Date.now() - t0,
+             by: Object.fromEntries(cams.map(c=>[c.name, { dxCm: c.dxCm || 0, dyCm: c.dyCm || 0 }])) };
+  console.log('[헐 전용 머리 맞춤] 사진 머리 영역 설명 ' + (before*100).toFixed(1) + '% → <b>' + (base*100).toFixed(1) + '%</b>'
+    + ' · 기준 ' + H.last.ref + ' · ' + (moved.length ? '옮김: ' + moved.join(' / ') : '옮긴 사진 없음')
+    + ' · 칸 ' + N + ' · ' + H.last.ms + 'ms (헐에만 씀 — 얼굴·viewCal·가닥 배치는 그대로 · 끄기 HULL_ALIGN.on=false)');
+  return out;
+}
+
 function buildHairStrandsFromPaths(){
   if(!state.strandPaths) return null;
   const headEll = getHeadEllipsoid();
@@ -1610,9 +1723,12 @@ function buildHairStrandsFromPaths(){
   const NY = 64;                 // 높이 버킷 수
   const yTop = CY + b;           // 크라운(두피선 최고점) ↔ 두피 돔 꼭대기 — 뿌리 출발점 고정
   const mapY = (v, py) => yTop - (py - v.crownY) * v.sy; // 배율은 뷰별(눈/턱 실측 우선)
+  /* (2026-12-02) 헐 관측만 머리끼리 맞춘 사본 카메라로 — 위 HULL_ALIGN 배너. views(얼굴 기준)는 아래 가닥·viewCal에 그대로 */
+  let hullViews = views;
+  try{ hullViews = hullAlignViews(views, names, yTop, CY, headEll); }catch(eH){ console.warn('[헐 전용 머리 맞춤] 실패 — 얼굴 기준 카메라로', eH); hullViews = views; }
   let yBot = CY - b;             // 최저점: 각 뷰 hairEndY 최댓값의 모델 y 중 최솟값
   names.forEach(n=>{
-    const v = views[n];
+    const v = hullViews[n];
     let maxEnd = -1;
     for(let x=0; x<v.maskInf.w; x++){
       if(v.maskInf.scalpY[x] >= 0 && v.maskInf.hairEndY[x] > maxEnd) maxEnd = v.maskInf.hairEndY[x];
@@ -1629,7 +1745,7 @@ function buildHairStrandsFromPaths(){
   const capViewTop = {};
   if(HAIR_TOP_CAP.on){
     names.forEach(n=>{
-      const v = views[n];
+      const v = hullViews[n];
       const tY = hairTopYOf(v.maskInf);
       if(!tY) return;
       const vals = [];
@@ -1651,7 +1767,7 @@ function buildHairStrandsFromPaths(){
   // 으로 취급돼 깊이 실측이 통째로 왜곡됐음 — 실기기의 납작 두상 헐 원인 중 하나)
   const obs = Array.from({length:NY}, ()=>[]);
   names.forEach(n=>{
-    const v = views[n];
+    const v = hullViews[n];
     const minX = new Float32Array(NY).fill(Infinity);
     const maxX = new Float32Array(NY).fill(-Infinity);
     // 컬럼 스팬이 지나가는 높이 버킷마다 좌우 극값 갱신.
