@@ -1458,9 +1458,14 @@ function hullAlignViews(views, names, yTop, CY, Eh){
     for(let i=0; i<N; i++){ if(!keep[i]) continue; uv(c, i, o);
       const gx = Math.floor(o[0]/cell), gy = Math.floor(o[1]/cell);
       for(let dy=-rad; dy<=rad; dy++) for(let dx=-rad; dx<=rad; dx++){ const X=gx+dx, Y=gy+dy; if(X>=0 && Y>=0 && X<gw && Y<gh) Hm[Y*gw+X] = 1; } }
-    let nM = 0, miss = 0;
-    for(let y=0; y<gh; y++) for(let x=0; x<gw; x++) if(c.smp.at((x+0.5)*cell, (y+0.5)*cell) > 0){ nM++; if(!Hm[y*gw+x]) miss++; }
-    return nM ? 1 - miss/nM : 1;
+    /* (2026-12-02b) 덮음만 보면 늘 100% — 넘침(덩어리가 머리 영역 밖으로 비친 칸)도 본다 → 겹침 IoU */
+    let nM = 0, nH = 0, inter = 0;
+    for(let y=0; y<gh; y++) for(let x=0; x<gw; x++){
+      const m = c.smp.at((x+0.5)*cell, (y+0.5)*cell) > 0, hh = Hm[y*gw+x] === 1;
+      if(m) nM++; if(hh) nH++; if(m && hh) inter++;
+    }
+    const uni = nM + nH - inter;
+    return uni ? inter / uni : 1;
   }
   const keep = new Uint8Array(N);
   function score(){
@@ -1491,7 +1496,7 @@ function hullAlignViews(views, names, yTop, CY, Eh){
   cams.forEach(c=>{ if(c.dxCm || c.dyCm) out[c.name] = Object.assign({}, views[c.name], { cx: c.cx, crownY: c.crownY }); });
   H.last = { before, after: base, moved, ref: refI >= 0 ? cams[refI].name : '-', voxels: N, ms: Date.now() - t0,
              by: Object.fromEntries(cams.map(c=>[c.name, { dxCm: c.dxCm || 0, dyCm: c.dyCm || 0 }])) };
-  console.log('[헐 전용 머리 맞춤] 사진 머리 영역 설명 ' + (before*100).toFixed(1) + '% → <b>' + (base*100).toFixed(1) + '%</b>'
+  console.log('[헐 전용 머리 맞춤] 사진 머리 영역과 덩어리 겹침(IoU) ' + (before*100).toFixed(1) + '% → <b>' + (base*100).toFixed(1) + '%</b>'
     + ' · 기준 ' + H.last.ref + ' · ' + (moved.length ? '옮김: ' + moved.join(' / ') : '옮긴 사진 없음')
     + ' · 칸 ' + N + ' · ' + H.last.ms + 'ms (헐에만 씀 — 얼굴·viewCal·가닥 배치는 그대로 · 끄기 HULL_ALIGN.on=false)');
   return out;
