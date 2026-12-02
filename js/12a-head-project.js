@@ -2587,6 +2587,25 @@ async function buildRealFaceMeshBase(faceMetrics){
         : 1;
       FACE_BUILD.sideYaw[angle] = { yawAbs, trust };   // 진단 패널이 읽어 간다
       if(trust <= 0) return null;   // 이 각도로는 깊이를 못 잰다 → front 유지
+      /* (2026-12-02c) 옆 사진 MediaPipe 점이 쓰는 각도와 안 맞으면 깊이로 안 씀 — FACE_YAW_FIT 배너.
+         실측(곱슬 손님): 윤곽은 57°/−58°(투표 61.6°/−54.4°와 맞음)인데 옆 사진 점은 29°/−33° 얼굴 모양 →
+         그 점을 60°로 되쏘면 이마·턱이 3cm씩 끌려 나와 얼굴이 평평해짐. 각도가 아니라 <b>점</b>을 의심.
+         규칙: 쓰는 각도에서의 점 어긋남 ÷ 점이 제일 잘 맞는 각도의 어긋남 > maxRatio 이면 이 사진은 측면 보정에서 뺌.
+         끄기 FACE_YAW_FIT.gate=false · 문턱 FACE_YAW_FIT.maxRatio */
+      if(FACE_YAW_FIT && FACE_YAW_FIT.gate !== false){
+        const q = FACE_YAW_FIT.last && FACE_YAW_FIT.last[angle];
+        if(q && q.res > 0 && q.resAtFused != null){
+          const ratio = q.resAtFused / q.res, lim = FACE_YAW_FIT.maxRatio || 1.5;
+          FACE_BUILD.sideYaw[angle].lmRatio = ratio;
+          if(ratio > lim){
+            FACE_BUILD.sideYaw[angle].gated = true;
+            console.log('[얼굴 측면 점 검사] ' + angle + ': <b>측면 보정에서 뺌</b> — 옆 사진 점이 ' + q.yaw + '° 얼굴 모양인데 쓰는 각도는 '
+              + (q.fused != null ? q.fused.toFixed(1) : '?') + '° (어긋남 ' + (q.resAtFused*100).toFixed(1) + '% vs ' + (q.res*100).toFixed(1) + '% · ×' + ratio.toFixed(2) + ' > ×' + lim + ')'
+              + ' → 이 사진 점으로 깊이를 재면 얼굴이 평평해짐 · 정면 굴곡 유지 (끄기 FACE_YAW_FIT.gate=false)');
+            return null;
+          }
+        }
+      }
       return { angle, raw: lmSide.rawLandmarks, confidence, trust };
     }).filter(Boolean);
     /* 가중평균은 신뢰도를 정규화해 버리므로(합으로 나눈다) trust를 confidence에
