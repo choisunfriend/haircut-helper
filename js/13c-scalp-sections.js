@@ -1399,7 +1399,8 @@ function hairTopYOf(maskInf){
    ══════════════════════════════════════════════════════════════════ */
 var HULL_ALIGN = (typeof window !== 'undefined' && window.HULL_ALIGN) || {
   on: !(typeof location !== 'undefined' && /[?&]hullalign=0\b/.test(location.search)),
-  maxCm: 2,        // 옮기는 범위(가로·세로 각각)
+  maxCm: 3,        // 옮기는 범위(가로·세로 각각) — (12-02c) 2cm 상한에 3세트 모두 걸려서 3cm로
+  strands: true,   // (12-02c) 가닥(lift0)·viewCal도 머리 카메라로 — 헐만 옮기면 가닥이 헐 밖으로 접힘(왼쪽 0.5→7.1%) · 끄기 HULL_ALIGN.strands=false
   step: 0.05,      // 3D 칸 크기(모델 단위) — 13b p2p는 0.03, 여기는 후보마다 다시 깎아 조금 굵게
   tolCm: 0.6,      // 마스크 판정 여유(13b p2pTolCm과 같음)
   minGain: 0.004,  // 이만큼 안 좋아지면 안 옮김(REGROW.photoAlignMinGain과 같음)
@@ -1731,6 +1732,12 @@ function buildHairStrandsFromPaths(){
   /* (2026-12-02) 헐 관측만 머리끼리 맞춘 사본 카메라로 — 위 HULL_ALIGN 배너. views(얼굴 기준)는 아래 가닥·viewCal에 그대로 */
   let hullViews = views;
   try{ hullViews = hullAlignViews(views, names, yTop, CY, headEll); }catch(eH){ console.warn('[헐 전용 머리 맞춤] 실패 — 얼굴 기준 카메라로', eH); hullViews = views; }
+  /* (2026-12-02c) 머리카락은 머리 카메라로 — 가닥 올리기(jobs)·viewCal·되쏘기·깊이 주기 모두 같은 카메라.
+     얼굴은 12a가 랜드마크로 따로 만들므로 영향 없음. 기준 사진(정면)은 안 옮겨서 얼굴과 머리 사이는 정면 기준 그대로. */
+  if(HULL_ALIGN.strands !== false && hullViews !== views){
+    let nMoved = 0; names.forEach(n=>{ if(hullViews[n] !== views[n]){ views[n] = hullViews[n]; nMoved++; } });
+    if(nMoved) console.log('[헐 전용 머리 맞춤] 가닥도 같은 머리 카메라로 올림 — 옮긴 사진 ' + nMoved + '장 (끄기 HULL_ALIGN.strands=false)');
+  }
   let yBot = CY - b;             // 최저점: 각 뷰 hairEndY 최댓값의 모델 y 중 최솟값
   names.forEach(n=>{
     const v = hullViews[n];
