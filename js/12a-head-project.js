@@ -1945,6 +1945,94 @@ function faceBoundEllipseNorm(lm){
 }
 
 /* 얼굴 z 보정 스위치. 최상위에 둔다 — 안쪽 함수들이 클로저로 보고, 검사도 본다. */
+/* ══════════════════════════════════════════════════════════════════
+   [얼굴 돌려 맞추기] (2026-12-02) 옆 사진 한 장으로 각도 확인 — <b>지금은 기록만</b>(동작 안 바꿈)
+   ─────────────────────────────────────────────────────────────────
+   사용자: "각도가 확실한지는 어떻게 알아?" · "각도투표는 반대편 얼굴이 안 보일 경우를 대비해서 만든 거야"
+   생각: 눈·코·입 사이 간격·폭·높이는 정면 사진이 이미 정함. 옆 사진이 새로 주는 건 깊이(z)뿐.
+     → 정면 얼굴(MediaPipe 468점 x·y·z)을 yaw·pitch만 바꿔 가며 돌려서, 옆 사진의 <b>보이는 쪽</b> 점
+       (가운데선 + 가까운 쪽 눈·눈썹·입꼬리)에 2D 닮음변환(배율·회전·이동)으로 맞춤. 어긋남이 가장 작은 yaw가 답.
+     · 반대편 얼굴은 안 씀(가까운 쪽은 옆 사진에서 코끝↔눈꼬리 거리가 먼 쪽)
+     · 어긋남은 눈→턱 길이로 나눈 %(사진 크기와 무관)
+     · 굴곡 날카로움 = 최적 ±10°에서 어긋남이 얼마나 커지나 — 작으면(평평) 이 사진으로는 각도를 못 가림(85~90° 근처)
+   한계: 정면 MediaPipe z가 틀리면 그 오차가 각도에 섞임 · 부호 관례는 앱(getViewYawDeg)에 맞춰 찍음
+   끄기 FACE_YAW_FIT.on=false · 다시 찍기 FACE_YAW_FIT.run()
+   ══════════════════════════════════════════════════════════════════ */
+var FACE_YAW_FIT = (typeof window !== 'undefined' && window.FACE_YAW_FIT) || { on: true, last: {}, _sig: '' };
+(function(){
+  const MID = [10, 151, 9, 8, 168, 6, 197, 195, 5, 4, 1, 2, 0, 13, 14, 17, 18, 200, 199, 175, 152];
+  const SIDE_R = [33, 133, 159, 145, 70, 105, 107, 61, 40, 91, 129, 49];     // 사진 속 왼쪽(손님 오른쪽)
+  const SIDE_L = [263, 362, 386, 374, 300, 334, 336, 291, 270, 321, 358, 279]; // 사진 속 오른쪽(손님 왼쪽)
+  function pts(lm){ const W = lm.imgW || 1, H = lm.imgH || 1; return lm.rawLandmarks.map(p=>p ? [p.x*W, p.y*H, p.z*W] : null); }
+  /* 2D 닮음변환 최소제곱 잔차(RMS) — A를 B에 맞춤 */
+  function simRes(A, B){
+    const n = A.length; let ax=0, ay=0, bx=0, by=0;
+    for(let i=0;i<n;i++){ ax+=A[i][0]; ay+=A[i][1]; bx+=B[i][0]; by+=B[i][1]; }
+    ax/=n; ay/=n; bx/=n; by/=n;
+    let sxx=0, sxy=0, saa=0;
+    for(let i=0;i<n;i++){ const u=A[i][0]-ax, v=A[i][1]-ay, p=B[i][0]-bx, q=B[i][1]-by; sxx += u*p + v*q; sxy += u*q - v*p; saa += u*u + v*v; }
+    const a = sxx/saa, b = sxy/saa; let e = 0;
+    for(let i=0;i<n;i++){ const u=A[i][0]-ax, v=A[i][1]-ay, X = a*u - b*v + bx, Y = b*u + a*v + by; e += (X-B[i][0])**2 + (Y-B[i][1])**2; }
+    return Math.sqrt(e/n);
+  }
+  function fitView(F, S, idx, scaleS){
+    const A0 = idx.map(i=>F[i]), B = idx.map(i=>[S[i][0], S[i][1]]);
+    let cx=0, cy=0, cz=0; A0.forEach(p=>{ cx+=p[0]; cy+=p[1]; cz+=p[2]; }); cx/=A0.length; cy/=A0.length; cz/=A0.length;
+    const C = A0.map(p=>[p[0]-cx, p[1]-cy, p[2]-cz]);
+    const curve = [];
+    let best = { e: Infinity, yaw: 0, pitch: 0 };
+    for(let yw=-100; yw<=100; yw+=1){
+      const ty = yw*Math.PI/180, c = Math.cos(ty), s = Math.sin(ty);
+      let eY = Infinity;
+      for(let pt=-20; pt<=20; pt+=4){
+        const tp = pt*Math.PI/180, cp = Math.cos(tp), sp = Math.sin(tp);
+        const A = C.map(p=>{ const x = c*p[0] + s*p[2], z = -s*p[0] + c*p[2]; return [x, cp*p[1] - sp*z]; });
+        const e = simRes(A, B);
+        if(e < eY) eY = e;
+        if(e < best.e) best = { e, yaw: yw, pitch: pt };
+      }
+      curve.push(eY);
+    }
+    const at = d=>{ const k = Math.round(Math.max(-100, Math.min(100, d))) + 100; return curve[k] / scaleS; };
+    return { yaw: best.yaw, pitch: best.pitch, res: best.e/scaleS, at, sharp: (Math.min(at(best.yaw-10), at(best.yaw+10)) - best.e/scaleS) };
+  }
+  FACE_YAW_FIT.run = function(force){
+    if(!FACE_YAW_FIT.on) return null;
+    const L = state.landmarks || {}, lf = L.front;
+    if(!lf || !lf.rawLandmarks || lf.rawLandmarks.length < 468) return null;
+    const sig = ['left','right'].map(a=>L[a] && L[a].rawLandmarks ? a + (L[a].rawLandmarks[1].x).toFixed(4) : '-').join('|') + lf.rawLandmarks[1].x.toFixed(4);
+    if(!force && sig === FACE_YAW_FIT._sig) return FACE_YAW_FIT.last;
+    FACE_YAW_FIT._sig = sig; FACE_YAW_FIT.last = {};
+    const F = pts(lf), rows = [];
+    ['left','right'].forEach(a=>{
+      const ls = L[a]; if(!ls || !ls.rawLandmarks || ls.rawLandmarks.length < 468 || ls._silhouette) return;
+      const S = pts(ls);
+      const dd = (i,j)=>Math.hypot(S[i][0]-S[j][0], S[i][1]-S[j][1]);
+      const nearR = dd(1,33) > dd(1,263);                      // 코끝에서 먼 쪽 눈꼬리 = 카메라 쪽 얼굴
+      const idx = MID.concat(nearR ? SIDE_R : SIDE_L).filter(i=>F[i] && S[i]);
+      const scaleS = Math.max(1, Math.hypot(S[168][0]-S[152][0], S[168][1]-S[152][1]));   // 미간→턱
+      const r = fitView(F, S, idx, scaleS);
+      let fused = null, pnp = null; try{ fused = getViewYawDeg(a); }catch(e){} if(typeof ls.poseYawDeg === 'number') pnp = ls.poseYawDeg;
+      /* 부호: 앱 관례로 — 투표·PnP 부호와 반대로 나오면 뒤집어 읽음(돌리는 방향 관례 차이) */
+      const ref = (fused != null && fused !== 0) ? fused : pnp;
+      const flip = ref != null && Math.sign(ref) !== Math.sign(r.yaw) && r.yaw !== 0;
+      const yawApp = flip ? -r.yaw : r.yaw, conv = d=> d == null ? null : (flip ? -d : d);
+      const pc = v=> v == null ? '-' : (v*100).toFixed(1) + '%';
+      FACE_YAW_FIT.last[a] = { yaw: yawApp, pitch: r.pitch, res: r.res, sharp: r.sharp, nPts: idx.length, near: nearR ? 'R' : 'L',
+                               resAtFused: fused != null ? r.at(conv(fused)) : null, resAtPnp: pnp != null ? r.at(conv(pnp)) : null, fused, pnp };
+      rows.push('  ' + a + ': 돌려 맞춘 yaw <b>' + yawApp + '°</b>(위아래 ' + r.pitch + '°) · 어긋남 ' + pc(r.res)
+        + ' | 투표 ' + (fused != null ? fused.toFixed(1) + '°에서 ' + pc(fused != null ? r.at(conv(fused)) : null) : '-')
+        + ' · PnP ' + (pnp != null ? pnp.toFixed(1) + '°에서 ' + pc(r.at(conv(pnp))) : '-')
+        + ' | 날카로움 +' + pc(r.sharp) + (r.sharp < 0.005 ? ' ⚠ 평평 — 이 사진으로는 각도를 못 가림' : '')
+        + ' · 점 ' + idx.length + '(가운데선 + ' + (nearR ? '사진 왼쪽' : '사진 오른쪽') + ' 얼굴)' + (flip ? ' · 부호 뒤집어 읽음' : ''));
+    });
+    if(rows.length) console.log('[얼굴 돌려 맞추기] 정면 얼굴을 돌려 옆 사진의 보이는 점에 맞춤 — <b>기록만</b>(동작 안 바꿈 · 끄기 FACE_YAW_FIT.on=false)\n' + rows.join('\n')
+      + '\n  읽는 법 — 어긋남은 미간→턱 길이 대비. 투표 각도에서의 어긋남이 최적보다 많이 크면 투표가 틀렸을 가능성. 날카로움이 작으면 각도를 못 가림.');
+    return FACE_YAW_FIT.last;
+  };
+  if(typeof window !== 'undefined') window.FACE_YAW_FIT = FACE_YAW_FIT;
+})();
+
 const FACE_Z_FIX = { matchBaseline: true, trustWeighted: true };
 /* (2026-10-27) 360 옆얼굴 윤곽으로 정중선 깊이 — buildRealFaceMeshBase의 prof360Map 주석 참고.
    sigmaCm: 정중선 보정을 좌우로 퍼뜨리는 폭 · minScore: 옆모습 점수(13b profileOf) 하한 · pairFrac: 두 번째 사진도 쓸 점수 비 */
@@ -2398,6 +2486,7 @@ async function buildRealFaceMeshBase(faceMetrics){
   const PROFILE_YAW_GATE = { on: true, minDeg: 35, fullDeg: 55 };
   let _profileTrust = 0;   // [진단용] 실제로 먹은 측면 깊이 신뢰도(0~1)
   function usableSideViews(){
+    try{ if(typeof FACE_YAW_FIT !== 'undefined') FACE_YAW_FIT.run(); }catch(eY){ console.warn('[얼굴 돌려 맞추기] 실패', eY); }
     const sides = ['left','right'].map(angle=>{
       const lmSide = state.landmarks && state.landmarks[angle];
       if(!lmSide || !lmSide.rawLandmarks || lmSide.rawLandmarks.length < 468) return null;
