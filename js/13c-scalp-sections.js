@@ -1403,6 +1403,12 @@ var HULL_ALIGN = (typeof window !== 'undefined' && window.HULL_ALIGN) || {
   step: 0.05,      // 3D 칸 크기(모델 단위) — 13b p2p는 0.03, 여기는 후보마다 다시 깎아 조금 굵게
   tolCm: 0.6,      // 마스크 판정 여유(13b p2pTolCm과 같음)
   minGain: 0.004,  // 이만큼 안 좋아지면 안 옮김(REGROW.photoAlignMinGain과 같음)
+  /* (2026-12-03) 닮음 맞춤 — 옮기기 뒤에 배율(×0.9~1.1)·롤(±8°)까지 찾아 기록 · 각도(yaw)는 ±30° 곡선만 찍음
+     사용자: "사진 크기 그냥 맞춰서는 뒷머리와 일치시키기 힘들거 같고, 틀어져 있어서" · "안면부 기준·헤어헐 분리해서 따로"
+     디버그 0950(곱슬)·0953(남자) 오프라인 실험: 헐 겹침은 yaw 15°~90°에서 ±0.02로 평평 → <b>헐로는 각도를 못 정함</b>(둥근 머리는 돌려도 실루엣이 같음)
+       → 각도는 얼굴(12a 닮음 윤곽)로, 헐은 배율·롤·이동만
+     sim: 'log'(기본 · 기록만) | 'apply'(배율까지 헐 사본 카메라에 넣음 — 롤은 아래 헐 계산이 세로줄 단위라 못 넣음) | false(끔) */
+  sim: 'log',
   last: null,
 };
 function hullAlignViews(views, names, yTop, CY, Eh){
@@ -1415,7 +1421,7 @@ function hullAlignViews(views, names, yTop, CY, Eh){
   names.forEach(n=>{
     const v = views[n], smp = getViewMaskSampler(n);
     if(!v || !v.Rb || !smp || !v.maskInf) return;
-    cams.push({ name:n, R:v.Rb, s:v.s, sy:v.sy, cx0:v.cx, cy0:v.crownY, cx:v.cx, crownY:v.crownY,
+    cams.push({ name:n, R:v.Rb, R0:v.Rb, k:1, rollDeg:0, dyaw:0, s:v.s, sy:v.sy, cx0:v.cx, cy0:v.crownY, cx:v.cx, crownY:v.crownY,
                 smp, iw:v.maskInf.w, ih:v.maskInf.h, tol: Math.max(1, H.tolCm / (v.s * cm)) });
   });
   if(cams.length < 2) return out;
@@ -1433,15 +1439,16 @@ function hullAlignViews(views, names, yTop, CY, Eh){
     if(!(D > 0) || !((-B2 + Math.sqrt(D)) / (2*A2) > 0.01)) return false;
     return !(C2 <= 0 && f[0]*(x-ex)+f[1]*(y-ey)+f[2]*(z-ez) >= 0);
   }
-  cams.forEach(c=>{
+  function hideOf(c){
     const f = [c.R[6], c.R[7], c.R[8]], hid = new Uint8Array(N);
     for(let i=0; i<N; i++){ const x=P[3*i], y=P[3*i+1], z=P[3*i+2];
       hid[i] = (hitE(f,x,y,z,0,0,0,Eh.a*0.85,Eh.b*0.85,Eh.c*0.85) || hitE(f,x,y,z,0,-0.32,0.05,Eh.a*0.8,0.32,Eh.c*0.85)) ? 1 : 0; }
-    c.hid = hid; c.ok = new Uint8Array(N);
-  });
+    return hid;
+  }
+  cams.forEach(c=>{ c.hid = hideOf(c); c.ok = new Uint8Array(N); });
   const uv = (c, i, o)=>{ const x=P[3*i], y=P[3*i+1], z=P[3*i+2];
-    o[0] = (c.R[0]*x + c.R[1]*y + c.R[2]*z) / c.s + c.cx;
-    o[1] = c.crownY + (yTop - ((c.R[3]*x + c.R[4]*y + c.R[5]*z) + CY)) / c.sy; };
+    o[0] = (c.R[0]*x + c.R[1]*y + c.R[2]*z) / (c.s*c.k) + c.cx;
+    o[1] = c.crownY + (yTop - ((c.R[3]*x + c.R[4]*y + c.R[5]*z) + CY)) / (c.sy*c.k); };
   const o = [0,0];
   function carve(c){                                   // 이 사진이 이 칸을 머리(또는 기권)라고 하나
     const r = c.tol, ok = c.ok;
@@ -1493,12 +1500,57 @@ function hullAlignViews(views, names, yTop, CY, Eh){
     else { c.dxCm = 0; c.dyCm = 0; }
     c.cx = c.cx0 + c.dxCm*pxPerCm; c.crownY = c.cy0 + c.dyCm*pyPerCm; carve(c);
   }
-  cams.forEach(c=>{ if(c.dxCm || c.dyCm) out[c.name] = Object.assign({}, views[c.name], { cx: c.cx, crownY: c.crownY }); });
+  /* ── (2026-12-03) 닮음 맞춤(배율·롤) + 각도 곡선 — 옮기기 결과에서 이어서 · 기록만(sim='apply'면 배율까지 넣음) ── */
+  const simRows = []; let simLast = null, simMsg = '';
+  // 롤: 카메라 가로·세로 축(R 0~5)을 시선축 둘레로 돌림 = 사진을 돌림(모델 원점 투영 둘레)
+  const rollR = (R, deg)=>{ const t = deg*Math.PI/180, c = Math.cos(t), s = Math.sin(t), q = R.slice();
+    for(let j=0; j<3; j++){ q[j] = c*R[j] - s*R[3+j]; q[3+j] = s*R[j] + c*R[3+j]; } return q; };
+  // yaw: 모델을 세로축 둘레로 돌린 카메라 R·Ry
+  const yawR = (R, deg)=>{ const t = deg*Math.PI/180, c = Math.cos(t), s = Math.sin(t), q = R.slice();
+    for(let r=0; r<3; r++){ const a = R[3*r], b = R[3*r+2]; q[3*r] = a*c - b*s; q[3*r+2] = a*s + b*c; } return q; };
+  if(H.sim){
+    let simBase = base;
+    for(let i=0; i<cams.length; i++){
+      if(i === refI) continue;
+      const c = cams[i]; let best = { v: simBase, k: 1, roll: 0 };
+      for(const k of [0.9, 0.95, 1, 1.05, 1.1]) for(let rl=-8; rl<=8; rl+=4){
+        if(k === 1 && rl === 0) continue;
+        c.k = k; c.R = rollR(c.R0, rl); carve(c);
+        const v = score(); if(v > best.v + 1e-6) best = { v, k, roll: rl };
+      }
+      c.k = best.k; c.rollDeg = best.roll; c.R = rollR(c.R0, best.roll); carve(c);
+      const gain = best.v - simBase; simBase = best.v;
+      // 각도 곡선 — 배율·롤 그대로 두고 yaw만 ±30°(가림도 다시 계산)
+      const curve = [];
+      for(let dy=-30; dy<=30; dy+=10){
+        c.R = yawR(rollR(c.R0, c.rollDeg), dy); const h0 = c.hid; c.hid = hideOf(c); carve(c);
+        curve.push([dy, score()]); c.hid = h0;
+      }
+      c.R = rollR(c.R0, c.rollDeg); c.hid = hideOf(c); carve(c);
+      const vs = curve.map(q=>q[1]), spread = Math.max(...vs) - Math.min(...vs);
+      const byaw = curve.reduce((p,q)=>q[1] > p[1] ? q : p);
+      c.simGain = gain;
+      simRows.push('  ' + c.name + ': 배율 ×' + c.k.toFixed(2) + (c.k <= 0.9 || c.k >= 1.1 ? '(끝)' : '') + ' · 롤 ' + (c.rollDeg > 0 ? '+' : '') + c.rollDeg + '°' + (Math.abs(c.rollDeg) >= 8 ? '(끝)' : '')
+        + ' · 겹침 +' + (gain*100).toFixed(1) + '%p'
+        + ' | 각도 곡선(지금 기준 Δyaw) ' + curve.map(q=>(q[0] > 0 ? '+' : '') + q[0] + '°:' + (q[1]*100).toFixed(1)).join(' ')
+        + ' · 폭 ' + (spread*100).toFixed(1) + '%p' + (spread < 0.02 ? ' → 평평 — 헐로는 각도 못 정함' : ' → 헐은 ' + (byaw[0] > 0 ? '+' : '') + byaw[0] + '° 쪽을 더 좋아함(참고만)'));
+    }
+    simLast = { before: base, after: simBase, by: Object.fromEntries(cams.map(c=>[c.name, { k: c.k, roll: c.rollDeg, gain: c.simGain || 0 }])) };
+    simMsg = ('[헐 닮음 맞춤] ' + (H.sim === 'apply' ? '<b>적용</b>(배율만 · 롤은 기록만)' : '기록만') + ' — 옮기기 뒤 겹침(IoU) ' + (base*100).toFixed(1) + '% → <b>' + (simBase*100).toFixed(1) + '%</b>'
+      + ' · 기준 ' + (refI >= 0 ? cams[refI].name : '-') + ' (얼굴과 따로 · 헐 사본 카메라만)\n' + simRows.join('\n')
+      + '\n  읽는 법 — 배율·롤이 (끝)에 붙으면 그 사진 자(얼굴 눈→턱)와 머리 실루엣이 크게 어긋난 것. 각도 곡선 폭이 2%p 안이면 헐은 각도를 가리지 못함(각도는 [얼굴 돌려 맞추기]의 닮음 윤곽으로).'
+      + ' 켜기 HULL_ALIGN.sim=\'apply\' · 끄기 HULL_ALIGN.sim=false');
+    if(H.sim !== 'apply') cams.forEach(c=>{ c.k = 1; });
+  }
+  cams.forEach(c=>{ if(c.dxCm || c.dyCm || c.k !== 1) out[c.name] = Object.assign({}, views[c.name], { cx: c.cx, crownY: c.crownY, s: views[c.name].s * c.k, sy: views[c.name].sy * c.k }); });
   H.last = { before, after: base, moved, ref: refI >= 0 ? cams[refI].name : '-', voxels: N, ms: Date.now() - t0,
              by: Object.fromEntries(cams.map(c=>[c.name, { dxCm: c.dxCm || 0, dyCm: c.dyCm || 0 }])) };
   console.log('[헐 전용 머리 맞춤] 사진 머리 영역과 덩어리 겹침(IoU) ' + (before*100).toFixed(1) + '% → <b>' + (base*100).toFixed(1) + '%</b>'
     + ' · 기준 ' + H.last.ref + ' · ' + (moved.length ? '옮김: ' + moved.join(' / ') : '옮긴 사진 없음')
     + ' · 칸 ' + N + ' · ' + H.last.ms + 'ms (헐에만 씀 — 얼굴·viewCal·가닥 배치는 그대로 · 끄기 HULL_ALIGN.on=false)');
+  H.last.sim = simLast;
+  if(simMsg) console.log(simMsg);
+  try{ if(H.sim && typeof VIEW_FIT_COMPARE === 'function') VIEW_FIT_COMPARE(); }catch(eC){}
   return out;
 }
 

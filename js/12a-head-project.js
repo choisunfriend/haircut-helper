@@ -1956,7 +1956,8 @@ function faceBoundEllipseNorm(lm){
      · 어긋남은 눈→턱 길이로 나눈 %(사진 크기와 무관)
      · 굴곡 날카로움 = 최적 ±10°에서 어긋남이 얼마나 커지나 — 작으면(평평) 이 사진으로는 각도를 못 가림(85~90° 근처)
    한계: 정면 MediaPipe z가 틀리면 그 오차가 각도에 섞임 · 부호 관례는 앱(getViewYawDeg)에 맞춰 찍음
-   끄기 FACE_YAW_FIT.on=false · 다시 찍기 FACE_YAW_FIT.run()
+   끄기 FACE_YAW_FIT.on=false · 다시 찍기 FACE_YAW_FIT.run(true)
+   (2026-12-03) + 닮음 윤곽(배율·롤·이동·각도 다 풂) · 비교 표 VIEW_FIT_COMPARE() · 끄기 FACE_YAW_FIT.sim=false
    ══════════════════════════════════════════════════════════════════ */
 var FACE_YAW_FIT = (typeof window !== 'undefined' && window.FACE_YAW_FIT) || { on: true, last: {}, _sig: '' };
 (function(){
@@ -2068,6 +2069,96 @@ var FACE_YAW_FIT = (typeof window !== 'undefined' && window.FACE_YAW_FIT) || { o
     const sharp = Math.min(atY(best.yaw-10), atY(best.yaw+10)) - best.e;
     return { yaw: best.yaw, pitch: best.pitch, zk: best.zk, res: best.e, at: atY, sharp, rows: rows.length, hairRows };
   }
+  /* ── (2026-12-03) 닮음 윤곽 맞춤 — 미간→턱 길이로 크기를 고정하지 않고 <b>배율·롤·가로·세로·yaw·pitch</b>를 다 풀어 맞춤 ──────
+     사용자: "단순히 미간에서 턱으로 이어지는 라인을 맞추기만 하는게 아니라, 사진을 확대 축소 회전하는 과정을 다 써서 일치시킨 다음에 각도를 재봐야"
+     위 outlineFit 은 옆 사진 MediaPipe 미간·턱 점으로 크기·세로 자리를 정함 → 옆 사진이 크게 돌면 그 점이 표준 얼굴 추측(~30°)이라 크기부터 틀림
+     여기선 옆 사진 점은 <b>처음 자리</b>(배율 1·세로 0)로만 쓰고, 배율 ×0.8~1.2 · 롤 ±12° · 세로 ±20%(미간→턱) 를 같이 찾음 · 가로는 줄별 차의 중앙값
+     맞추는 선 = 정면 468점을 돌린 얼굴의 앞쪽 옆선(이마 조금 위 ~ 턱, 30칸) ↔ 사람 윤곽 앞쪽 경계(머리카락에 막힌 줄은 뺌)
+     기록만 · 끄기 FACE_YAW_FIT.sim=false */
+  if(FACE_YAW_FIT.sim == null) FACE_YAW_FIT.sim = true;
+  function simOutlineFit(F, S, ls, mi){
+    if(!mi || !mi.maskW || !mi.personMask) return { why: '사람 윤곽 없음' };
+    const w = mi.maskW, h = mi.maskH, kx = w / (ls.imgW || w), ky = h / (ls.imgH || h);
+    const at = (x, y)=>{ if(!(x >= 0 && y >= 0 && x < w && y < h)) return -1; const k = (y|0)*w + (x|0);
+      if(mi.reasonMask && mi.reasonMask[k] === 1) return 2; return mi.personMask[k] ? 1 : 0; };
+    const P = i=>[S[i][0]*kx, S[i][1]*ky];
+    const eyeMid = [(P(33)[0] + P(263)[0])/2, (P(33)[1] + P(263)[1])/2], nose = P(1);
+    const dir = nose[0] >= eyeMid[0] ? 1 : -1;
+    const yT = P(168)[1], yB = P(152)[1], L = yB - yT;
+    if(!(L > 10)) return { why: '미간→턱이 너무 짧음' };
+    // 사진 쪽: 줄마다 얼굴 앞쪽 경계(가로 px) — NaN = 못 씀(머리카락·사진 밖·사람 아님)
+    const y0 = Math.max(0, Math.floor(yT - 0.45*L)), y1 = Math.min(h - 1, Math.ceil(yB + 0.25*L));
+    const edge = new Float32Array(y1 - y0 + 1).fill(NaN);
+    let nEdge = 0, nHair = 0;
+    for(let y=y0; y<=y1; y++){
+      let x = eyeMid[0]; if(at(x, y) !== 1) x = nose[0] - dir*2; if(at(x, y) !== 1) continue;
+      for(let n=0; n < w*0.3; n++){
+        const c = at(x + dir*n, y);
+        if(c === 1) continue;
+        if(c === 0){ edge[y - y0] = (x + dir*(n - 0.5)) * dir; nEdge++; }
+        else if(c === 2) nHair++;
+        break;
+      }
+    }
+    if(nEdge < 0.3*(y1 - y0)) return { why: '앞쪽 경계 줄 ' + nEdge + '개(머리카락 ' + nHair + ')' };
+    const edgeAt = Y=>{ const r = Math.round(Y) - y0; return r >= 0 && r < edge.length ? edge[r] : NaN; };
+    let cx=0, cy=0, cz=0, nF=0; F.forEach(p=>{ if(p){ cx+=p[0]; cy+=p[1]; cz+=p[2]; nF++; } }); cx/=nF; cy/=nF; cz/=nF;
+    const C = F.map(p=>p ? [p[0]-cx, p[1]-cy, p[2]-cz] : null);
+    const NB = 30, T0 = -0.35, T1 = 1.0;
+    const bu = new Float32Array(NB), bv = new Float32Array(NB), bOk = new Uint8Array(NB);
+    const d = new Float32Array(NB);
+    function prof(yw, pt, sg){            // 돌린 얼굴 앞쪽 옆선 → (앞으로 u, 아래로 v) 미간 기준 · 미간→턱 = 1
+      const ty = yw*Math.PI/180, c = Math.cos(ty), s = Math.sin(ty), tp = pt*Math.PI/180, cp = Math.cos(tp), sp = Math.sin(tp);
+      const pr = p=>{ const x = c*p[0] + s*p[2], z = -s*p[0] + c*p[2]; return [x, cp*p[1] - sp*z]; };
+      const pT = pr(C[168]), pB = pr(C[152]), Lm = pB[1] - pT[1];
+      if(!(Lm > 1e-6)) return false;
+      bOk.fill(0); bu.fill(-Infinity);
+      for(let i=0; i<C.length; i++){ if(!C[i]) continue; const q = pr(C[i]), t = (q[1] - pT[1]) / Lm;
+        const b = Math.floor((t - T0) / (T1 - T0) * NB); if(b < 0 || b >= NB) continue;
+        const u = sg * (q[0] - pT[0]) / Lm;
+        if(u > bu[b]){ bu[b] = u; bv[b] = t; bOk[b] = 1; } }
+      return true;
+    }
+    /* 한 자세(배율 k·롤 r·세로 tyv)의 어긋남 — <b>모델 크기(L·k)로 나눔</b>: px로 재면 작게 줄일수록 어긋남도 작아져 배율이 늘 하한으로 붙음 */
+    function evalPose(k, r, tyv){
+      const cr = Math.cos(r), sr = Math.sin(r), S2 = L*k;
+      let n = 0, tot = 0;
+      for(let b=0; b<NB; b++){ if(!bOk[b]) continue; tot++;
+        const u = bu[b]*S2, v = bv[b]*S2;                 // u = 앞(+dir 쪽), v = 아래
+        const X = (u*dir)*cr - v*sr, Y = (u*dir)*sr + v*cr + yT + tyv;
+        const E = edgeAt(Y); if(!isFinite(E)) continue;
+        d[n++] = E - X*dir; }
+      if(n < 10 || n < 0.5*tot) return null;
+      const sd = Array.prototype.slice.call(d, 0, n).sort((p,q)=>p-q), med = sd[n>>1];
+      let e = 0; for(let i=0; i<n; i++) e += (d[i] - med)**2;
+      return { e: Math.sqrt(e/n) / S2 + 0.03*(1 - n/tot), k, roll: r*180/Math.PI, ty: tyv/L, tx: med*dir/L, n, tot };
+    }
+    function fitPose(fine){               // 거친 격자 → 그 둘레 촘촘히
+      let best = null;
+      const take = o=>{ if(o && (!best || o.e < best.e)) best = o; };
+      for(let k=0.8; k<=1.2001; k+=0.1) for(let r=-12; r<=12; r+=4) for(let t=-0.2; t<=0.2001; t+=0.05) take(evalPose(k, r*Math.PI/180, t*L));
+      if(best && fine){ const b0 = best;
+        for(let k=b0.k-0.075; k<=b0.k+0.0751; k+=0.025) for(let r=b0.roll-3; r<=b0.roll+3.01; r+=1.5) for(let t=b0.ty-0.05; t<=b0.ty+0.0501; t+=0.025)
+          if(k >= 0.75 && k <= 1.25) take(evalPose(k, r*Math.PI/180, t*L)); }
+      return best || { e: Infinity };
+    }
+    const curve = new Array(96).fill(Infinity);
+    let best = { e: Infinity };
+    const tryYaw = (m, fine, pts)=>{ for(const sg of [1, -1]) for(const pt of pts){
+        if(!prof(m, pt, sg)) continue;
+        const r = fitPose(fine); if(r.e < curve[m]) curve[m] = r.e;
+        if(r.e < best.e) best = Object.assign(r, { yaw: m, pitch: pt, sg }); } };
+    for(let m=0; m<=93; m+=3) tryYaw(m, false, [-10, 0, 10]);
+    const m0 = best.yaw, p0 = best.pitch;
+    for(let m=Math.max(0, m0-4); m<=Math.min(95, m0+4); m++) tryYaw(m, true, [p0-5, p0, p0+5]);
+    if(!isFinite(best.e)) return { why: '맞출 수 없음' };
+    for(let m=1; m<96; m++) if(!isFinite(curve[m]) && isFinite(curve[m-1])) curve[m] = curve[m-1];
+    for(let m=94; m>=0; m--) if(!isFinite(curve[m]) && isFinite(curve[m+1])) curve[m] = curve[m+1];
+    const atM = v=>curve[Math.max(0, Math.min(95, Math.round(Math.abs(v))))];
+    const sharp = Math.min(atM(best.yaw-10), atM(best.yaw+10)) - best.e;
+    return { yaw: best.yaw, pitch: best.pitch, k: best.k, roll: best.roll, tx: best.tx, ty: best.ty, res: best.e, at: atM, curve,
+             sharp, used: best.n, bins: best.tot, rows: nEdge, hairRows: nHair };
+  }
   FACE_YAW_FIT.run = function(force){
     if(!FACE_YAW_FIT.on) return null;
     const L = state.landmarks || {}, lf = L.front;
@@ -2113,13 +2204,58 @@ var FACE_YAW_FIT = (typeof window !== 'undefined' && window.FACE_YAW_FIT) || { o
             + ' · 쓴 줄 ' + O.rows + '/24' + (O.hairRows ? '(머리카락에 막힌 줄 ' + O.hairRows + ')' : ''));
         }
       }catch(eO){ rows.push('    윤곽: 실패 ' + (eO && eO.message)); }
+      /* (2026-12-03) 닮음 윤곽 — 배율·롤·이동까지 풀고 각도 */
+      if(FACE_YAW_FIT.sim) try{
+        const Q = simOutlineFit(F, S, ls, state.hairMasks && state.hairMasks[a]);
+        FACE_YAW_FIT.last[a].sim = Q;
+        if(Q.why) rows.push('    닮음 윤곽: 못 함 — ' + Q.why);
+        else {
+          const sgn = ref != null ? Math.sign(ref) || 1 : 1, Y = Q.yaw * sgn;
+          Q.yawApp = Y; Q.resAtFused = fused != null ? Q.at(fused) : null; Q.resAtPnp = pnp != null ? Q.at(pnp) : null;
+          // 점 맞춤(위 r)과 합친 판정 — 각자 최솟값으로 나눠 더함(|각| 기준)
+          let jm = 0, je = Infinity;
+          const pAt = m=>Math.min(r.at(m), r.at(-m)), pMin = Math.max(1e-6, r.res), qMin = Math.max(1e-6, Q.res);
+          for(let m=0; m<=95; m++){ const e = pAt(m)/pMin + Q.at(m)/qMin; if(e < je){ je = e; jm = m; } }
+          Q.joint = jm * sgn;
+          rows.push('    <b>닮음 윤곽</b>(배율·롤·이동·각도 다 풂): yaw <b>' + Y + '°</b>(위아래 ' + Q.pitch + '°) · 배율 ×' + Q.k.toFixed(2)
+            + ' · 롤 ' + (Q.roll >= 0 ? '+' : '') + Q.roll.toFixed(0) + '° · 세로 ' + (Q.ty*100).toFixed(0) + '% · 가로 ' + (Q.tx*100).toFixed(0) + '%(미간→턱 대비)'
+            + ' · 어긋남 ' + pc(Q.res) + ' | 투표에서 ' + pc(Q.resAtFused) + ' · PnP에서 ' + pc(Q.resAtPnp)
+            + ' | 날카로움 +' + pc(Q.sharp) + (Q.sharp < 0.005 ? ' ⚠ 평평' : '') + ' · 쓴 칸 ' + Q.used + '/' + Q.bins
+            + (Q.hairRows ? ' · 머리카락에 막힌 줄 ' + Q.hairRows : '')
+            + '\n      점+닮음윤곽 합친 yaw <b>' + Q.joint + '°</b>'
+            + ' · 각도별 어긋남 ' + [15,30,45,60,75,90].map(m=>m + '°:' + pc(Q.at(m))).join(' '));
+        }
+      }catch(eQ){ rows.push('    닮음 윤곽: 실패 ' + (eQ && eQ.message)); }
     });
     if(rows.length) console.log('[얼굴 돌려 맞추기] 정면 얼굴을 돌려 옆 사진의 보이는 점에 맞춤 — <b>기록만</b>(동작 안 바꿈 · 끄기 FACE_YAW_FIT.on=false)\n' + rows.join('\n')
       + '\n  읽는 법 — 어긋남은 미간→턱 길이 대비. 투표 각도에서의 어긋남이 최적보다 많이 크면 투표가 틀렸을 가능성. 날카로움이 작으면 각도를 못 가림.');
+    try{ if(rows.length) VIEW_FIT_COMPARE(); }catch(eC){}
     return FACE_YAW_FIT.last;
   };
   if(typeof window !== 'undefined') window.FACE_YAW_FIT = FACE_YAW_FIT;
 })();
+
+/* [옆 사진 맞춤 비교] (2026-12-03) 각도·크기를 재는 방법들을 한 표로 — 얼굴 기준과 헐 기준을 따로 · 기록만
+   콘솔: VIEW_FIT_COMPARE() (헐 맞춤 뒤 자동으로 한 번 찍음) */
+function VIEW_FIT_COMPARE(){
+  const L = (typeof FACE_YAW_FIT !== 'undefined' && FACE_YAW_FIT.last) || {};
+  const Hs = (typeof HULL_ALIGN !== 'undefined' && HULL_ALIGN.last && HULL_ALIGN.last.sim) || null;
+  const f = v=> v == null || !isFinite(v) ? '   -  ' : ((v > 0 ? '+' : '') + Math.round(v) + '°').padStart(6);
+  const out = ['[옆 사진 맞춤 비교] 얼굴 기준 각도 vs 헐 기준 배율·롤 (기록만 — 지금 쓰는 각도는 「투표」)',
+    '  사진   투표   PnP  점맞춤  윤곽  닮음윤곽(배율·롤)      점+닮음 | 헐: 배율·롤·겹침↑'];
+  ['left', 'right', 'back'].forEach(a=>{
+    const r = L[a] || {}, O = r.outline || {}, Q = r.sim || {}, h = Hs && Hs.by && Hs.by[a];
+    let fused = r.fused; if(fused == null && a !== 'back'){ try{ fused = getViewYawDeg(a); }catch(e){} }
+    const qs = Q.yawApp != null ? f(Q.yawApp) + ' ×' + Q.k.toFixed(2) + ' ' + (Q.roll >= 0 ? '+' : '') + Q.roll.toFixed(0) + '°' : '      -      ';
+    out.push('  ' + a.padEnd(5) + f(fused) + f(r.pnp) + f(r.yaw) + f(O.yawApp) + '  ' + qs.padEnd(20) + f(Q.joint)
+      + ' | ' + (h ? '×' + h.k.toFixed(2) + ' ' + (h.roll > 0 ? '+' : '') + h.roll + '° +' + (h.gain*100).toFixed(1) + '%p' : '-'));
+  });
+  out.push('  읽는 법 — 점맞춤 = 옆 사진 MediaPipe 점(옆이 크면 표준 얼굴 추측이라 ~30°로 끌림) · 윤곽 = 미간→턱 자 고정 · 닮음윤곽 = 배율·롤·이동까지 풂(35° 아래는 앞 경계가 뺨이라 약함)'
+    + ' · 헐 배율이 ×0.9/×1.1 끝이면 얼굴 자와 머리 실루엣이 어긋남');
+  console.log(out.join('\n'));
+  return out;
+}
+if(typeof window !== 'undefined') window.VIEW_FIT_COMPARE = VIEW_FIT_COMPARE;
 
 const FACE_Z_FIX = { matchBaseline: true, trustWeighted: true };
 /* (2026-10-27) 360 옆얼굴 윤곽으로 정중선 깊이 — buildRealFaceMeshBase의 prof360Map 주석 참고.
