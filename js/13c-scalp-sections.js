@@ -1408,7 +1408,7 @@ var HULL_ALIGN = (typeof window !== 'undefined' && window.HULL_ALIGN) || {
      디버그 0950(곱슬)·0953(남자) 오프라인 실험: 헐 겹침은 yaw 15°~90°에서 ±0.02로 평평 → <b>헐로는 각도를 못 정함</b>(둥근 머리는 돌려도 실루엣이 같음)
        → 각도는 얼굴(12a 닮음 윤곽)로, 헐은 배율·롤·이동만
      sim: 'log'(기본 · 기록만) | 'apply'(배율까지 헐 사본 카메라에 넣음 — 롤은 아래 헐 계산이 세로줄 단위라 못 넣음) | false(끔) */
-  sim: false,      // (12-03b) 회전 맞춤은 느림(폰 수 초) → 평소엔 끔 · 콘솔 HULL_ALIGN.check() 로 마지막 사진에 한 번 돌려 기록 · 'log' = 매번 기록 · 'apply' = 배율·이동만 헐에 넣음
+  sim: 'apply',    // (12-03c) 두 출발점이 같은 답을 낸 롤·배율·이동만 헐에 넣음 · (12-03b) 회전 맞춤은 느림(폰 수 초) → 평소엔 끔 · 콘솔 HULL_ALIGN.check() 로 마지막 사진에 한 번 돌려 기록 · 'log' = 매번 기록 · 'apply' = 배율·이동만 헐에 넣음
   last: null,
 };
 function hullAlignViews(views, names, yTop, CY, Eh){
@@ -1502,7 +1502,7 @@ function hullAlignViews(views, names, yTop, CY, Eh){
     c.cx = c.cx0 + c.dxCm*pxPerCm; c.crownY = c.cy0 + c.dyCm*pyPerCm; carve(c);
   }
   /* ── (2026-12-03) 닮음 맞춤(배율·롤) + 각도 곡선 — 옮기기 결과에서 이어서 · 기록만(sim='apply'면 배율까지 넣음) ── */
-  const simRows = []; let simLast = null, simMsg = '';
+  const simRows = []; let simLast = null, simMsg = ''; H.last0 = base;
   cams.forEach(c=>{ c.dxCm0 = c.dxCm || 0; c.dyCm0 = c.dyCm || 0; });
   // 롤: 카메라 가로·세로 축(R 0~5)을 시선축 둘레로 돌림 = 사진을 돌림(모델 원점 투영 둘레)
   const rollR = (R, deg)=>{ const t = deg*Math.PI/180, c = Math.cos(t), s = Math.sin(t), q = R.slice();
@@ -1518,61 +1518,88 @@ function hullAlignViews(views, names, yTop, CY, Eh){
   const pitchR = (R, deg)=>{ const t = deg*Math.PI/180, c = Math.cos(t), s = Math.sin(t), q = R.slice();
     for(let r=0; r<3; r++){ const a = R[3*r+1], b = R[3*r+2]; q[3*r+1] = a*c + b*s; q[3*r+2] = -a*s + b*c; } return q; };
   if(H.sim){
-    let simBase = base; const tSim = Date.now();
+    const tSim = Date.now();
     const lim = { pitch: 15, roll: 15, k0: 0.9, k1: 1.1 }, maxS = maxC + 1;   // 이동은 옮기기 단계보다 1cm 넓게
-    cams.forEach(c=>{ c.pitchDeg = 0; c.rollDeg = 0; c.k = 1; c.base0 = null; });
     const setCam = c=>{ const pxc = 1 / Math.max(1e-9, c.s * cm), pyc = 1 / Math.max(1e-9, c.sy * cm);
       c.R = rollR(pitchR(c.R0, c.pitchDeg), c.rollDeg); c.cx = c.cx0 + (c.dxCm||0)*pxc; c.crownY = c.cy0 + (c.dyCm||0)*pyc; };
     const order = cams.map((c, i)=>i).filter(i=>i !== refI);
-    const gainOf = {};
-    for(let rnd=0; rnd<3; rnd++){
-      for(const i of order){
-        const c = cams[i], st = { pitchDeg: rnd ? 1.5 : 3, rollDeg: rnd ? 1.5 : 3, k: 0.02, dxCm: 0.5, dyCm: 0.5 };
-        const before = simBase;
-        for(const key of ['pitchDeg', 'rollDeg', 'k', 'dxCm', 'dyCm']){
-          const cur = c[key] || (key === 'k' ? 1 : 0); let bv = cur, best = simBase;
-          for(const m of (rnd ? [-1, 1] : [-2, -1, 1, 2])){
-            const v = cur + m*st[key];
-            if(key === 'k' ? (v < lim.k0 - 1e-9 || v > lim.k1 + 1e-9) : key === 'pitchDeg' || key === 'rollDeg' ? Math.abs(v) > 15 + 1e-9 : Math.abs(v) > maxS + 1e-9) continue;
-            c[key] = v; setCam(c); if(key === 'pitchDeg') c.hid = hideOf(c); carve(c);
-            const sc = score(); if(sc > best + 1e-4){ best = sc; bv = v; }
+    const KEYS = ['pitchDeg', 'rollDeg', 'k', 'dxCm', 'dyCm'];
+    const refresh = ()=>{ cams.forEach(c=>{ setCam(c); c.hid = hideOf(c); carve(c); }); return score(); };
+    /* (2026-12-03c) 두 출발점에서 따로 풀어 <b>같은 답이 나온 값만</b> 넣는다.
+       디버그 1036·1038 오프라인: 칸 크기만 0.05→0.07로 바꿔도 롤 −6°→−1.5°, 가로 +4→−4cm로 뒤집힘 = 겹침 면이 평평해서
+       좌표 하강이 아무 데나 멈춤. 한 번 푼 값을 그대로 넣으면 잡음을 넣는 것 → 출발점 A(옮기기 결과)·B(0)에서 각각 풀고
+       롤 ±2° · 배율 ±0.03 · 이동 ±0.75cm 안에서 일치 + 범위 끝 아님 + 그 사진 덕 겹침 +1%p 이상일 때만 평균값을 헐에 넣음. */
+    function descend(initShift){
+      cams.forEach(c=>{ c.pitchDeg = 0; c.rollDeg = 0; c.k = 1; c.dxCm = initShift ? c.dxCm0 : 0; c.dyCm = initShift ? c.dyCm0 : 0; if(c === cams[refI]){ c.dxCm = 0; c.dyCm = 0; } });
+      let simBase = refresh(); const start = simBase; const gainOf = {};
+      for(let rnd=0; rnd<3; rnd++){
+        for(const i of order){
+          const c = cams[i], st = { pitchDeg: rnd ? 1.5 : 3, rollDeg: rnd ? 1.5 : 3, k: 0.02, dxCm: 0.5, dyCm: 0.5 };
+          const before = simBase;
+          for(const key of KEYS){
+            const cur = c[key] || (key === 'k' ? 1 : 0); let bv = cur, best = simBase;
+            for(const m of (rnd ? [-1, 1] : [-2, -1, 1, 2])){
+              const v = cur + m*st[key];
+              if(key === 'k' ? (v < lim.k0 - 1e-9 || v > lim.k1 + 1e-9) : key === 'pitchDeg' || key === 'rollDeg' ? Math.abs(v) > 15 + 1e-9 : Math.abs(v) > maxS + 1e-9) continue;
+              c[key] = v; setCam(c); if(key === 'pitchDeg') c.hid = hideOf(c); carve(c);
+              const sc = score(); if(sc > best + 1e-4){ best = sc; bv = v; }
+            }
+            c[key] = bv; setCam(c); if(key === 'pitchDeg') c.hid = hideOf(c); carve(c); simBase = best;
           }
-          c[key] = bv; setCam(c); if(key === 'pitchDeg') c.hid = hideOf(c); carve(c); simBase = best;
+          gainOf[c.name] = (gainOf[c.name] || 0) + (simBase - before);
         }
-        gainOf[c.name] = (gainOf[c.name] || 0) + (simBase - before);
       }
+      const E = (v, lo, hi)=> v <= lo + 1e-6 || v >= hi - 1e-6;
+      return { start, end: simBase, by: Object.fromEntries(cams.map(c=>{
+        const edge = []; if(E(c.pitchDeg, -15, 15)) edge.push('피치'); if(E(c.rollDeg, -15, 15)) edge.push('롤'); if(E(c.k, 0.9, 1.1)) edge.push('배율');
+        if(E(c.dxCm||0, -maxS, maxS)) edge.push('가로'); if(E(c.dyCm||0, -maxS, maxS)) edge.push('세로');
+        return [c.name, { pitch: c.pitchDeg, roll: c.rollDeg, k: c.k, dxCm: c.dxCm||0, dyCm: c.dyCm||0, gain: gainOf[c.name] || 0, edge }]; })) };
     }
-    const gain = simBase - base;
-    // 각도 곡선 — 맞춘 회전 그대로 두고 yaw만 ±30°(가림도 다시 계산)
+    const A = descend(true), B = descend(false);
+    const sg = v=>(v > 0 ? '+' : '') + v.toFixed(1);
+    const fmt = q=>'피치 ' + sg(q.pitch) + '° 롤 ' + sg(q.roll) + '° ×' + q.k.toFixed(2) + ' 가로 ' + sg(q.dxCm) + ' 세로 ' + sg(q.dyCm) + 'cm';
+    const tol = { roll: 2, k: 0.03, dxCm: 0.75, dyCm: 0.75 };
+    const applyBy = {};
     for(const i of order){
-      const c = cams[i], curve = [], R1 = c.R;
-      for(let dy=-30; dy<=30; dy+=10){ c.R = yawR(R1, dy); const h0 = c.hid; c.hid = hideOf(c); carve(c); curve.push([dy, score()]); c.hid = h0; }
-      c.R = R1; c.hid = hideOf(c); carve(c);
-      const vs = curve.map(q=>q[1]), spread = Math.max(...vs) - Math.min(...vs), byaw = curve.reduce((p,q)=>q[1] > p[1] ? q : p);
-      const edge = [], E = (v, lo, hi)=> v <= lo + 1e-6 || v >= hi - 1e-6;
-      if(E(c.pitchDeg, -15, 15)) edge.push('피치'); if(E(c.rollDeg, -15, 15)) edge.push('롤'); if(E(c.k, 0.9, 1.1)) edge.push('배율');
-      if(E(c.dxCm, -maxS, maxS)) edge.push('가로'); if(E(c.dyCm, -maxS, maxS)) edge.push('세로');
-      const g = gainOf[c.name] || 0; c.simGain = g; c.simEdge = edge; c.simSure = !edge.length && g >= 0.02;
-      const sg = v=>(v > 0 ? '+' : '') + v.toFixed(1);
-      simRows.push('  ' + c.name + ': 피치 ' + sg(c.pitchDeg) + '° · 롤 ' + sg(c.rollDeg) + '° · 배율 ×' + c.k.toFixed(2) + ' · 가로 ' + sg(c.dxCm||0) + 'cm · 세로 ' + sg(c.dyCm||0) + 'cm'
-        + ' · 이 사진으로 겹침 +' + (g*100).toFixed(1) + '%p'
-        + (c.simSure ? ' → <b>믿을 만</b>' : edge.length ? ' → ⚠ 범위 끝(' + edge.join('·') + ') — 못 믿음' : ' → 효과 작음(2%p 미만)')
-        + ' | 각도 곡선 ' + curve.map(q=>(q[0] > 0 ? '+' : '') + q[0] + '°:' + (q[1]*100).toFixed(1)).join(' ')
-        + ' · 폭 ' + (spread*100).toFixed(1) + '%p' + (spread < 0.02 ? ' → 평평(헐로 각도 못 정함)' : ' → +' + byaw[0] + '° 쪽(참고만)'));
+      const c = cams[i], a = A.by[c.name], bq = B.by[c.name];
+      const agree = {}; Object.keys(tol).forEach(key=>{ agree[key] = Math.abs(a[key] - bq[key]) <= tol[key] + 1e-6 && !a.edge.includes({roll:'롤',k:'배율',dxCm:'가로',dyCm:'세로'}[key]) && !bq.edge.includes({roll:'롤',k:'배율',dxCm:'가로',dyCm:'세로'}[key]); });
+      const g = Math.min(a.gain + (A.start - base), bq.gain + (B.start - base) );   // 보수적으로 작은 쪽
+      const gv = Math.max(a.gain, bq.gain);
+      const ok = gv >= 0.01;
+      const mean = key=> (a[key] + bq[key]) / 2;
+      const use = { roll: ok && agree.roll ? mean('roll') : 0, k: ok && agree.k ? mean('k') : 1,
+                    dxCm: ok && agree.dxCm ? mean('dxCm') : (c.dxCm0 || 0), dyCm: ok && agree.dyCm ? mean('dyCm') : (c.dyCm0 || 0) };
+      applyBy[c.name] = use; c.simSure = ok && agree.roll && agree.k; c.simGain = gv;
+      const got = Object.keys(agree).filter(key=>agree[key] && ok).map(key=>({roll:'롤',k:'배율',dxCm:'가로',dyCm:'세로'}[key]));
+      simRows.push('  ' + c.name + ': A(옮긴 데서) ' + fmt(a) + (a.edge.length ? ' ⚠끝(' + a.edge.join('·') + ')' : '') + ' · +' + (a.gain*100).toFixed(1) + '%p'
+        + ' | B(0에서) ' + fmt(bq) + (bq.edge.length ? ' ⚠끝(' + bq.edge.join('·') + ')' : '') + ' · +' + (bq.gain*100).toFixed(1) + '%p'
+        + ' → ' + (!ok ? '효과 작음(1%p 미만) — 안 넣음' : got.length ? '<b>넣음: ' + got.join('·') + '</b>(두 답 평균)' + (got.length < 4 ? ' · 갈린 값은 옮기기 결과 그대로' : '') : '두 답이 갈림 — 안 넣음(겹침 면이 평평)')
+        + ' · 피치는 기록만');
+      void g;
     }
-    simLast = { before: base, after: simBase, by: Object.fromEntries(cams.map(c=>[c.name, { k: c.k, roll: c.rollDeg, pitch: c.pitchDeg, dxCm: c.dxCm||0, dyCm: c.dyCm||0, gain: c.simGain || 0, sure: !!c.simSure }])) };
-    simMsg = ('[헐 회전 맞춤] 기록만(' + (Date.now() - tSim) + 'ms) — 머리 마스크로 피치·롤·배율·이동을 같이(yaw 고정 · 지금 회전은 PnP 그대로 위에 더함) · 겹침(IoU) ' + (base*100).toFixed(1) + '% → <b>' + (simBase*100).toFixed(1) + '%</b>'
-      + ' (+' + (gain*100).toFixed(1) + '%p) · 기준 ' + (refI >= 0 ? cams[refI].name : '-') + '\n' + simRows.join('\n')
-      + '\n  읽는 법 — 피치·롤은 지금 카메라(PnP)에 <b>더할</b> 값. 범위 끝(±15° · ×0.9/×1.1 · ±' + maxS + 'cm)에 걸리면 못 믿음. 옆 두 장 롤이 서로 반대면 고개 앞뒤(피치) 문제.'
-      + ' 끄기 HULL_ALIGN.sim=false');
-    // 다음 단계(헐 계산)는 회전을 못 받음 → 카메라를 원래대로(배율·이동은 sim='apply'일 때만)
-    cams.forEach(c=>{ c.R = c.R0; c.hid = hideOf(c); if(H.sim !== 'apply'){ c.dxCm = c.dxCm0; c.dyCm = c.dyCm0; } });
-    if(H.sim !== 'apply') cams.forEach(c=>{ c.k = 1; });
+    const doApply = H.sim === 'apply';
+    cams.forEach(c=>{ c.pitchDeg = 0; const u = applyBy[c.name];
+      if(doApply && u){ c.rollDeg = u.roll; c.k = u.k; c.dxCm = u.dxCm; c.dyCm = u.dyCm; }
+      else { c.rollDeg = 0; c.k = 1; c.dxCm = c.dxCm0; c.dyCm = c.dyCm0; } });
+    let after = refresh();
+    if(doApply && after < H.last0 - 1e-4){                 // 섞어 넣었더니 옮기기만 한 것보다 나쁨 → 옮기기 결과로
+      cams.forEach(c=>{ c.rollDeg = 0; c.k = 1; c.dxCm = c.dxCm0; c.dyCm = c.dyCm0; });
+      after = refresh(); simRows.push('  ⚠ 넣은 뒤 겹침이 옮기기 결과보다 낮아 되돌림');
+    }
+    base = doApply ? Math.max(base, after) : base;
+    simLast = { before: base, after, A: A.by, B: B.by, apply: applyBy,
+      by: Object.fromEntries(cams.map(c=>{ const a = A.by[c.name]; return [c.name, { k: c.k, roll: c.rollDeg, pitch: a ? a.pitch : 0, dxCm: c.dxCm||0, dyCm: c.dyCm||0, gain: c.simGain || 0, sure: !!c.simSure }]; })) };
+    simMsg = ('[헐 회전 맞춤] ' + (doApply ? '<b>헐에 넣음</b>' : '기록만') + '(' + (Date.now() - tSim) + 'ms) — 머리 마스크로 피치·롤·배율·이동(yaw 고정 · PnP 위에 더함) · 두 출발점 A·B 일치 검사'
+      + ' · 겹침(IoU) 옮기기 ' + (H.last0*100).toFixed(1) + '% → 넣은 뒤 <b>' + (after*100).toFixed(1) + '%</b> (A 끝 ' + (A.end*100).toFixed(1) + '% · B 끝 ' + (B.end*100).toFixed(1) + '%)'
+      + ' · 기준 ' + (refI >= 0 ? cams[refI].name : '-') + '\n' + simRows.join('\n')
+      + '\n  읽는 법 — A·B가 같은 자리에 멈추면 그 값은 사진이 정한 것, 갈리면 겹침 면이 평평해 아무 데나 멈춘 것(넣으면 잡음). 롤은 헐 관측을 픽셀마다 되돌려 넣고, 피치는 사진 평면 밖 회전이라 기록만.'
+      + ' 기록만 HULL_ALIGN.sim=\'log\' · 끄기 HULL_ALIGN.sim=false');
+    cams.forEach(c=>{ c.R = c.R0; });
   }
   cams.forEach(c=>{ const pxc = 1 / Math.max(1e-9, c.s * cm), pyc = 1 / Math.max(1e-9, c.sy * cm); c.cx = c.cx0 + (c.dxCm||0)*pxc; c.crownY = c.cy0 + (c.dyCm||0)*pyc; });
-  cams.forEach(c=>{ if(c.dxCm || c.dyCm || c.k !== 1) out[c.name] = Object.assign({}, views[c.name], { cx: c.cx, crownY: c.crownY, s: views[c.name].s * c.k, sy: views[c.name].sy * c.k }); });
+  cams.forEach(c=>{ if(c.dxCm || c.dyCm || c.k !== 1 || c.rollDeg) out[c.name] = Object.assign({}, views[c.name], { cx: c.cx, crownY: c.crownY, s: views[c.name].s * c.k, sy: views[c.name].sy * c.k, hullRoll: c.rollDeg || 0 }); });
   H.last = { before, after: base, moved, ref: refI >= 0 ? cams[refI].name : '-', voxels: N, ms: Date.now() - t0,
-             by: Object.fromEntries(cams.map(c=>[c.name, { dxCm: c.dxCm || 0, dyCm: c.dyCm || 0 }])) };
+             by: Object.fromEntries(cams.map(c=>[c.name, { dxCm: c.dxCm || 0, dyCm: c.dyCm || 0, roll: c.rollDeg || 0, k: c.k || 1 }])) };
   console.log('[헐 전용 머리 맞춤] 사진 머리 영역과 덩어리 겹침(IoU) ' + (before*100).toFixed(1) + '% → <b>' + (base*100).toFixed(1) + '%</b>'
     + ' · 기준 ' + H.last.ref + ' · ' + (moved.length ? '옮김: ' + moved.join(' / ') : '옮긴 사진 없음')
     + ' · 칸 ' + N + ' · ' + H.last.ms + 'ms (헐에만 씀 — 얼굴·viewCal·가닥 배치는 그대로 · 끄기 HULL_ALIGN.on=false)');
@@ -1871,6 +1898,18 @@ function buildHairStrandsFromPaths(){
       const sY = v.maskInf.scalpY[x], eY = v.maskInf.hairEndY[x];
       if(sY < 0 || eY < 0) continue;
       const topPx = (tYarr && tYarr[x] >= 0) ? Math.min(tYarr[x], sY) : sY;
+      /* (2026-12-03c) 헐 회전 맞춤의 롤 — 이 사진이 그 각도만큼 돌아 찍혔다고 보고, 세로줄을 픽셀마다 되돌려(사진 평면 회전) 버킷·가로를 잰다.
+         되돌린 좌표(u,v)는 원래 카메라(Rb)의 모델 평면 → 가로는 같은 자(v.s)로 픽셀처럼 바꿔 아래 축 기준 반폭에 그대로 들어간다. */
+      if(v.hullRoll){
+        const t = v.hullRoll*Math.PI/180, cs = Math.cos(t), sn = Math.sin(t), u1 = (x - v.cx) * v.s;
+        for(let py = topPx; py <= eY; py++){
+          const v1 = yTop - CY - (py - v.crownY) * v.sy;
+          const u = cs*u1 + sn*v1, vv = -sn*u1 + cs*v1, bi = bucketOfY(vv + CY), X = u / v.s + v.cx;
+          if(X < minX[bi]) minX[bi] = X;
+          if(X > maxX[bi]) maxX[bi] = X;
+        }
+        continue;
+      }
       const b0 = bucketOfY(mapY(v, topPx));
       const b1 = bucketOfY(mapY(v, eY));
       for(let bi=Math.min(b0,b1); bi<=Math.max(b0,b1); bi++){
@@ -2447,6 +2486,8 @@ function buildHairStrandsFromPaths(){
   // (2026-08-01) field를 함께 stash — 되쏘기·이식 쪽에서 결을 다시 참조할 수 있게.
   /* (2026-11-29) 다른 사진들로 깊이 주기 — 54 LIFT_DEPTH(자기 사진 시선 따라 앞뒤로만) */
   try{ if(typeof LIFT_DEPTH !== 'undefined' && LIFT_DEPTH.on && occProbe) LIFT_DEPTH.apply(canonicalStrands, occProbe, yTop, CY, viewCal); }catch(eLD){ console.warn('[깊이 주기] 실패', eLD); }
+  /* (2026-12-03) 3D 맞춤 — lift0 가닥(다른 사진 것)으로 사진마다 카메라 곡선 기록(56 CROSS_FIT · 기록만) */
+  try{ if(typeof CROSS_FIT !== 'undefined' && CROSS_FIT.on && occProbe) CROSS_FIT.run(canonicalStrands, occProbe, yTop, CY); if(CROSS_FIT.applyFit) CROSS_FIT.applyFit(canonicalStrands, occProbe, yTop, CY, viewCal); }catch(eCF){ console.warn('[3D 맞춤] 실패', eCF); }
   /* (2026-11-28) 올린 직후 가닥을 따로 남김 — 다시 기르기·가닥 수 맞추기가 모델을 바꾸기 <b>전</b> 상태(51 STAGE_DIAG 'lift0') */
   if(typeof STAGE_TAG !== 'undefined' && STAGE_TAG.on) STAGE_TAG.lifted = canonicalStrands.slice();
   try{ if(typeof STAGE_TAG !== 'undefined' && STAGE_TAG.audit) STAGE_TAG.audit('lift0', canonicalStrands); }catch(eTg){}
