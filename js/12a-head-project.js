@@ -2242,13 +2242,13 @@ function VIEW_FIT_COMPARE(){
   const Hs = (typeof HULL_ALIGN !== 'undefined' && HULL_ALIGN.last && HULL_ALIGN.last.sim) || null;
   const f = v=> v == null || !isFinite(v) ? '   -  ' : ((v > 0 ? '+' : '') + Math.round(v) + '°').padStart(6);
   const out = ['[옆 사진 맞춤 비교] 얼굴 기준 각도 vs 헐 기준 배율·롤 (기록만 — 지금 쓰는 각도는 「투표」)',
-    '  사진   투표   PnP  점맞춤  윤곽  닮음윤곽(배율·롤)      점+닮음 | 헐: 배율·롤·겹침↑'];
+    '  사진   투표   PnP  점맞춤  윤곽  닮음윤곽(배율·롤)      점+닮음 | 헐 회전 맞춤: 피치·롤·배율·겹침↑'];
   ['left', 'right', 'back'].forEach(a=>{
     const r = L[a] || {}, O = r.outline || {}, Q = r.sim || {}, h = Hs && Hs.by && Hs.by[a];
     let fused = r.fused; if(fused == null && a !== 'back'){ try{ fused = getViewYawDeg(a); }catch(e){} }
     const qs = Q.yawApp != null ? f(Q.yawApp) + ' ×' + Q.k.toFixed(2) + ' ' + (Q.roll >= 0 ? '+' : '') + Q.roll.toFixed(0) + '°' : '      -      ';
     out.push('  ' + a.padEnd(5) + f(fused) + f(r.pnp) + f(r.yaw) + f(O.yawApp) + '  ' + qs.padEnd(20) + f(Q.joint)
-      + ' | ' + (h ? '×' + h.k.toFixed(2) + ' ' + (h.roll > 0 ? '+' : '') + h.roll + '° +' + (h.gain*100).toFixed(1) + '%p' : '-'));
+      + ' | ' + (h ? '피치 ' + (h.pitch > 0 ? '+' : '') + (h.pitch||0).toFixed(1) + '° 롤 ' + (h.roll > 0 ? '+' : '') + h.roll.toFixed(1) + '° ×' + h.k.toFixed(2) + ' +' + (h.gain*100).toFixed(1) + '%p' + (h.sure ? ' 믿을 만' : '') : '- (HULL_ALIGN.check())'));
   });
   out.push('  읽는 법 — 점맞춤 = 옆 사진 MediaPipe 점(옆이 크면 표준 얼굴 추측이라 ~30°로 끌림) · 윤곽 = 미간→턱 자 고정 · 닮음윤곽 = 배율·롤·이동까지 풂(35° 아래는 앞 경계가 뺨이라 약함)'
     + ' · 헐 배율이 ×0.9/×1.1 끝이면 얼굴 자와 머리 실루엣이 어긋남');
