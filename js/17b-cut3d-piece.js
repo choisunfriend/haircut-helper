@@ -10596,7 +10596,7 @@ var VIEW_SEAM = (function () {
           대신 꼭대기가 뚜렷하고(prom) 지금 카메라보다 점수가 오를 때만. 카메라 전체(각도·롤·배율·가운데·정수리)를 13c 뷰캘리에서 바꿈 */
     hull: true,               // false = 예전 타원체 껍질
     fitMore: true,            // false = 예전 yaw·가로만
-    applyMeasured: true,      // false = 예전(실측 없는 쪽만 · 검증 게이트)
+    applyMeasured: false,     // (12-05c) 끔 — 사용자: "실사라서 각도는 … 찾아내면 맞아" · 각도는 57 AXIS_YAW(축+얼굴)가 정함. 무늬로 실측을 덮던 것(1700 왼쪽 42→79°) 막음 · 켜기 true
     promMin: 0.02, minScore: 0.05, minGain: 0.02, minCover: 0.3,
     sepMin: 0.03, sepDeg: 10, // 꼭대기와 ±sepDeg 밖 두 번째 꼭대기의 점수 차 — 오프라인(1117 왼쪽): 17° 0.095 vs 71° 0.083 처럼 멀리 떨어진 두 자리가 비기면 못 믿음
     kLo: 0.88, kHi: 1.12, dyCm: 3, rollDeg: 10,
