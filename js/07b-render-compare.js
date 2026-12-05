@@ -2019,6 +2019,19 @@ var PHOTO_CHECK = (function () {
         try { var gph = (typeof GLARE_ADD !== 'undefined' && GLARE_ADD.photo) ? GLARE_ADD.photo[c.angle] : null;
           if (gph && gph.url) { var b64 = gph.url.slice(gph.url.indexOf(',') + 1), bin = atob(b64), ub = new Uint8Array(bin.length); for (var bi = 0; bi < bin.length; bi++) ub[bi] = bin.charCodeAt(bi);
             add('cam' + ci + '.jpg', ub, { w: gph.w, h: gph.h, mode: gph.mode, enc: 'jpeg' }); } } catch (ePh) { H.notes.push('photo cam' + ci + ': ' + ePh.message); }
+        /* (2026-12-05) 각도 시험용 — 얼굴 랜드마크 468점(사진 비율 x,y · z) · 사람 윤곽 · 원본 사진 전체(얼굴 포함).
+           사용자: "얼굴과 헐을 붙인 상태에서 머리의 특징도 같이 붙여 써봐" — 위 .jpg는 머리 둘레만 남기고 얼굴을 지워서 얼굴 무늬로 각도를 못 잼 */
+        try { var lmI = state.landmarks && state.landmarks[c.angle];
+          if (lmI && lmI.rawLandmarks && lmI.rawLandmarks.length) { var LF = new Float32Array(lmI.rawLandmarks.length * 3);
+            lmI.rawLandmarks.forEach(function (q, qi) { LF[qi * 3] = q.x; LF[qi * 3 + 1] = q.y; LF[qi * 3 + 2] = q.z; });
+            add('cam' + ci + '.lm', LF, { imgW: lmI.imgW, imgH: lmI.imgH, poseYawDeg: lmI.poseYawDeg, posePitchDeg: lmI.posePitchDeg, poseRollDeg: lmI.poseRollDeg, lEarX: lmI.lEarX, rEarX: lmI.rEarX, earY: lmI.earY, face2D: lmI.face2D || null }); } } catch (eLm) { H.notes.push('lm cam' + ci + ': ' + eLm.message); }
+        try { var miP = state.hairMasks && state.hairMasks[c.angle];
+          if (miP && miP.personMask) { var pw = miP.maskW || miP.w, phh = miP.maskH || miP.h, PM = new Uint8Array(gw * gh), kxp = pw / c.iw, kyp = phh / c.ih;
+            for (y = 0; y < gh; y++) for (x = 0; x < gw; x++) PM[y * gw + x] = miP.personMask[Math.min(phh - 1, Math.floor((y + 0.5) * cell * kyp)) * pw + Math.min(pw - 1, Math.floor((x + 0.5) * cell * kxp))] > 0 ? 1 : 0;
+            add('cam' + ci + '.person', PM, { scale: '0/1 · 사람 윤곽' }); } } catch (ePm) { H.notes.push('person cam' + ci + ': ' + ePm.message); }
+        try { var fu = state.shots && state.shots[c.angle];
+          if (typeof fu === 'string' && fu.indexOf('base64,') > 0) { var b64f = fu.slice(fu.indexOf(',') + 1), binf = atob(b64f), uf = new Uint8Array(binf.length); for (var fi = 0; fi < binf.length; fi++) uf[fi] = binf.charCodeAt(fi);
+            add('cam' + ci + '.full', uf, { enc: fu.slice(5, fu.indexOf(';')), note: '분석 사진 전체(얼굴 포함) · 좌표 = 이 사진 px (cam iw·ih와 같은 틀)' }); } } catch (eF) { H.notes.push('full cam' + ci + ': ' + eF.message); }
         // (2026-10-25e) 세그멘테이션 확신도(03b SEG_CONF) — 칸 단위 ×255 · 없으면 안 넣음
         try { var SC = W.SEG_CONF && W.SEG_CONF.byView && W.SEG_CONF.byView[c.angle];
           if (SC && SC.map) { var CF = new Uint8Array(gw * gh), kxc = SC.w / c.iw, kyc = SC.h / c.ih;
