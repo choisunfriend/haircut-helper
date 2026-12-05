@@ -10587,7 +10587,20 @@ var VIEW_SEAM = (function () {
     tolDeg: 10,               // 검증 오차 허용
     minChangeDeg: 5,          // 이보다 작게 바뀌면 그대로
     yaw: {},                  // 적용된 각도: { [angle]: { deg, mask } } — 01 _rawViewYawDeg가 읽음
-    last: null
+    last: null,
+    /* (2026-12-05) v2 — 사용자: "사진 두 장을 겹쳐서 머리 모양이 나오게 구부리면 일치되는 부분이 좀 더 비슷해 지잖아?
+       그 때는 헤어헐이 깊이를 적용하기 전에 헐과 같은 거지" · "확대·이동·회전도 시켜보라고"
+       ① 씌우는 면 = 두상 타원체+2.5cm 대신 <b>사진 머리 영역으로 깎은 헐 겉면</b>(깊이 주기 전 · 프로브 전원 일치)
+       ② 찾는 값 = yaw·가로 + <b>배율·세로·롤</b>(좌표 하강)
+       ③ 적용 = PnP 실측이 있어도 넣음(예전엔 실측 없는 쪽만 → 양쪽 실측이면 한 번도 안 바뀜).
+          대신 꼭대기가 뚜렷하고(prom) 지금 카메라보다 점수가 오를 때만. 카메라 전체(각도·롤·배율·가운데·정수리)를 13c 뷰캘리에서 바꿈 */
+    hull: true,               // false = 예전 타원체 껍질
+    fitMore: true,            // false = 예전 yaw·가로만
+    applyMeasured: true,      // false = 예전(실측 없는 쪽만 · 검증 게이트)
+    promMin: 0.02, minScore: 0.05, minGain: 0.02, minCover: 0.3,
+    sepMin: 0.03, sepDeg: 10, // 꼭대기와 ±sepDeg 밖 두 번째 꼭대기의 점수 차 — 오프라인(1117 왼쪽): 17° 0.095 vs 71° 0.083 처럼 멀리 떨어진 두 자리가 비기면 못 믿음
+    kLo: 0.88, kHi: 1.12, dyCm: 3, rollDeg: 10,
+    cam: {}                   // 적용된 카메라: { [angle]: { mask, R, cx, crownY, s, sy } } — 13c applyTo가 넣음
   };
 
   /* ── 수학 ─────────────────────────────────────────────── */
@@ -10643,6 +10656,40 @@ var VIEW_SEAM = (function () {
     }
     return { P: P, N: Nn, n: P.length / 3 };
   }
+  /* (2026-12-05) 헐 겉면 — 바깥에서 두상 중심 쪽으로 걸어 들어오다 <b>모든 사진이 머리로 보는</b> 첫 자리(프로브 전원 일치 = 깎은 헐).
+     깊이 주기·가닥 깊이는 안 씀. 법선은 이웃 겉면 점으로(못 구하면 타원체 법선). */
+  function hullSurface(probe, E, yTop, CY, cmU) {
+    if (!probe || typeof probe.at !== 'function') return null;
+    var nPh = 72, nTh = 200, phMax = Math.PI * 0.62, R0 = new Float32Array(nPh * nTh), st = 0.5 / cmU, i, j;
+    var occ = function (x, y, z) { var r = probe.at(x, y + CY, z, true); return r && r.occ >= 0.5; };
+    var dirOf = function (i, j) { var ph = 0.05 + (phMax - 0.05) * i / (nPh - 1), th = -Math.PI + 2 * Math.PI * j / nTh;
+      return [E.a * Math.sin(ph) * Math.sin(th), E.b * Math.cos(ph), E.c * Math.sin(ph) * Math.cos(th)]; };   // 타원체 위 점 = 반지름 1배
+    for (i = 0; i < nPh; i++) for (j = 0; j < nTh; j++) {
+      var d = dirOf(i, j), L = Math.hypot(d[0], d[1], d[2]) || 1, tOut = 1 + 8 / cmU / L * 1, t = Math.max(1.8, tOut), tIn = 0.55, hit = -1;
+      var stp = st / L;
+      for (; t >= tIn; t -= stp * 2) { if (occ(d[0] * t, d[1] * t, d[2] * t)) { hit = t; break; } }
+      if (hit < 0) continue;
+      var lo = hit, hi = hit + stp * 2;                                   // 반으로 나눠 경계를 좁힘
+      for (var b = 0; b < 3; b++) { var m = (lo + hi) / 2; if (occ(d[0] * m, d[1] * m, d[2] * m)) lo = m; else hi = m; }
+      R0[i * nTh + j] = lo;
+    }
+    var P = [], Nn = [], pt = function (i, j) { var t = R0[i * nTh + ((j + nTh) % nTh)]; if (!(t > 0)) return null; var d = dirOf(i, (j + nTh) % nTh); return [d[0] * t, d[1] * t, d[2] * t]; };
+    for (i = 1; i < nPh - 1; i++) for (j = 0; j < nTh; j++) {
+      var c = pt(i, j); if (!c) continue;
+      var a = pt(i + 1, j), b2 = pt(i - 1, j), e = pt(i, j + 1), f = pt(i, j - 1), nx, ny, nz;
+      if (a && b2 && e && f) { var u = [a[0] - b2[0], a[1] - b2[1], a[2] - b2[2]], v = [e[0] - f[0], e[1] - f[1], e[2] - f[2]];
+        nx = u[1] * v[2] - u[2] * v[1]; ny = u[2] * v[0] - u[0] * v[2]; nz = u[0] * v[1] - u[1] * v[0];
+        if (nx * c[0] / (E.a * E.a) + ny * c[1] / (E.b * E.b) + nz * c[2] / (E.c * E.c) < 0) { nx = -nx; ny = -ny; nz = -nz; } }
+      else { nx = c[0] / (E.a * E.a); ny = c[1] / (E.b * E.b); nz = c[2] / (E.c * E.c); }
+      var nl = Math.hypot(nx, ny, nz) || 1; P.push(c[0], c[1], c[2]); Nn.push(nx / nl, ny / nl, nz / nl);
+    }
+    return P.length / 3 >= 500 ? { P: P, N: Nn, n: P.length / 3, hull: true } : null;
+  }
+  function rollR(R, deg) {   // 카메라 평면 회전(13c HULL_ALIGN과 같은 식)
+    var t = deg * Math.PI / 180, c = Math.cos(t), s_ = Math.sin(t), q = R.slice(), j;
+    for (j = 0; j < 3; j++) { q[j] = c * R[j] - s_ * R[3 + j]; q[3 + j] = s_ * R[j] + c * R[3 + j]; }
+    return q;
+  }
   function prj(cam, R, x, y, z, yTop, CY) { return [(R[0] * x + R[1] * y + R[2] * z) / cam.s + cam.cx, cam.crownY + (yTop - ((R[3] * x + R[4] * y + R[5] * z) + CY)) / cam.sy]; }
 
   /* 기준 사진(A)에서 겉면 점마다 3D 결과 잔결 무늬를 올려 둠 */
@@ -10696,8 +10743,8 @@ var VIEW_SEAM = (function () {
   }
 
   /* 옆 사진 한 장의 각도 찾기 — sign: 왼쪽 +1 · 오른쪽 −1 */
-  function estimate(camA, FA, camB, FB, sign, E, tU, yTop, CY) {
-    var Sf = surface(E, tU), ref = liftRef(camA, FA, Sf, yTop, CY);
+  function estimate(camA, FA, camB, FB, sign, E, tU, yTop, CY, Sf0) {
+    var Sf = Sf0 || surface(E, tU), ref = liftRef(camA, FA, Sf, yTop, CY);
     if (ref.length < 200) return { err: '기준 사진에서 올린 겉면 점이 적음(' + ref.length + ')' };
     var y0 = yawOf(camB.R), dxR = Math.round(S.dxPx * camB.iw / 488), dxS = Math.max(1, Math.round(S.dxStep * camB.iw / 488));
     var curve = [], best = null, deg, dx;
@@ -10713,7 +10760,37 @@ var VIEW_SEAM = (function () {
     }
     var ss = curve.map(function (r) { return r.s; }).sort(function (p, q) { return p - q; }), med = ss[ss.length >> 1];
     var cur = null; try { var Rc = camB.R, bc = null; for (dx = -dxR; dx <= dxR; dx += dxS) { var rc = scoreAt(camB, FB, Rc, ref, yTop, CY, dx); if (!bc || rc.s > bc.s) bc = rc; } cur = bc; } catch (e) {}
-    return { est: est, best: best, cur: cur, curDeg: y0, prom: best.s - med, edge: bi === 0 || bi === curve.length - 1, curve: curve, refN: ref.length };
+    var far = curve.filter(function (r) { return Math.abs(r.deg - best.deg) > S.sepDeg; }).reduce(function (m, r) { return Math.max(m, r.s); }, -Infinity);
+    var res = { sep: isFinite(far) ? best.s - far : 1, est: est, best: best, cur: cur, curDeg: y0, prom: best.s - med, edge: bi === 0 || bi === curve.length - 1, curve: curve, refN: ref.length, hull: !!Sf.hull };
+    if (S.fitMore && !res.edge) refine(res, camB, FB, ref, sign, y0, yTop, CY);
+    return res;
+  }
+  /* (2026-12-05) yaw 꼭대기에서 배율·세로·롤·가로·yaw를 같이 좌표 하강 — 축마다 양옆 곡선으로 뚜렷함도 잼 */
+  function refine(res, camB, FB, ref, sign, y0, yTop, CY) {
+    var cmU = 19; try { cmU = modelCmPerUnit() || 19; } catch (e) {}
+    var dyR = S.dyCm / (camB.sy * cmU), dxR = Math.round(S.dxPx * camB.iw / 488) * 1.5;
+    var p = { yaw: res.est, dx: res.best.dx || 0, dy: 0, k: 1, roll: 0 };
+    var lim = { yaw: [sign > 0 ? S.minDeg : -S.maxDeg, sign > 0 ? S.maxDeg : -S.minDeg], dx: [-dxR, dxR], dy: [-dyR, dyR], k: [S.kLo, S.kHi], roll: [-S.rollDeg, S.rollDeg] };
+    var stp = { yaw: 2, dx: Math.max(1, Math.round(3 * camB.iw / 488)), dy: 0.5 / (camB.sy * cmU), k: 0.03, roll: 2 };
+    var camOf = function (q) { return { s: camB.s / q.k, sy: camB.sy / q.k, cx: camB.cx + q.dx, crownY: camB.crownY + q.dy, iw: camB.iw }; };
+    var Rof = function (q) { return rollR(rotYaw(camB.R, q.yaw - y0), q.roll); };
+    var sc = function (q) { return scoreAt(camOf(q), FB, Rof(q), ref, yTop, CY, 0); };
+    var cur = sc(p), keys = ['dy', 'k', 'roll', 'dx', 'yaw'];
+    for (var rnd = 0; rnd < 3; rnd++) keys.forEach(function (key) {
+      var h = rnd ? stp[key] / 2 : stp[key], c0 = p[key], bv = c0;
+      [-2, -1, 1, 2].forEach(function (m) { var v = c0 + m * h; if (v < lim[key][0] - 1e-9 || v > lim[key][1] + 1e-9) return;
+        p[key] = v; var r = sc(p); if (r.s > cur.s + 1e-4) { cur = r; bv = v; } });
+      p[key] = bv;
+    });
+    var sharp = {}, edge = [];
+    keys.forEach(function (key) {      // 꼭대기에서 양옆 2칸 떨어졌을 때 점수가 얼마나 떨어지나
+      var c0 = p[key], h = stp[key] * 2, lo = Infinity;
+      [-1, 1].forEach(function (m) { var v = c0 + m * h; if (v < lim[key][0] - 1e-9 || v > lim[key][1] + 1e-9) return; p[key] = v; lo = Math.min(lo, cur.s - sc(p).s); });
+      p[key] = c0; sharp[key] = isFinite(lo) ? lo : 0;
+      if (Math.abs(c0 - lim[key][0]) < 1e-6 || Math.abs(c0 - lim[key][1]) < 1e-6) edge.push(key);
+    });
+    var cam = camOf(p);
+    res.fit = { p: p, score: cur, sharp: sharp, edge: edge, R: Rof(p), cx: cam.cx, crownY: cam.crownY, s: cam.s, sy: cam.sy, dyCm: p.dy * camB.sy * cmU, dxCm: p.dx * camB.s * cmU };
   }
 
   /* ── 앱 연결 ─────────────────────────────────────────── */
@@ -10750,10 +10827,12 @@ var VIEW_SEAM = (function () {
     var E = getHeadEllipsoid(), cmU = 19; try { cmU = modelCmPerUnit() || 19; } catch (e) {}
     var yTop = photo.yTop, CY = photo.CY, tU = S.thickCm / cmU;
     var sA = srcOf(camA); if (!E || !sA) return false;
-    var FA = makeField(sA);
+    var FA = makeField(sA), Sf = null;
+    if (S.hull) { try { Sf = hullSurface(probe, E, yTop, CY, cmU); } catch (e) { console.warn(TAG + ' 헐 겉면 실패 — 타원체 껍질로', e); } }
+    out.surf = Sf ? '헐 겉면 ' + Sf.n + '점' : '타원체+' + S.thickCm + 'cm';
     sides.forEach(function (a) {
       var cB = cams[a], sB = cB && srcOf(cB); if (!sB) return;
-      var r = null; try { r = estimate(camA, FA, cB, makeField(sB), a === 'left' ? 1 : -1, E, tU, yTop, CY); } catch (e) { r = { err: String(e && e.message || e) }; }
+      var r = null; try { r = estimate(camA, FA, cB, makeField(sB), a === 'left' ? 1 : -1, E, tU, yTop, CY, Sf); } catch (e) { r = { err: String(e && e.message || e) }; }
       r.meas = measuredYaw(a); out.views[a] = r;
     });
     // 검증 — 실측 있는 옆 사진에서 이음새 오차(크기 기준 · + = 이음새가 더 돌렸다고 봄)
@@ -10762,8 +10841,23 @@ var VIEW_SEAM = (function () {
     var checked = errs.length > 0, ok = checked ? errs.every(function (e) { return Math.abs(e) <= S.tolDeg; }) : S.applyUnchecked;
     var bias = checked ? errs.reduce(function (p, q) { return p + q; }, 0) / errs.length : 0;
     var changed = false;
+    /* (2026-12-05) 실측이 있어도 넣음 — 꼭대기 뚜렷 + 지금보다 점수 오름 + 겹침 충분 + 어느 축도 범위 끝 아님 */
+    if (S.applyMeasured && S.fitMore) sides.forEach(function (a) {
+      var r = out.views[a]; if (!r || r.err || !r.fit) return;
+      var f = r.fit, gain = f.score.s - (r.cur ? r.cur.s : 0), why = [];
+      if (r.edge || f.edge.length) why.push('범위 끝(' + (r.edge ? 'yaw' : f.edge.join('·')) + ')');
+      if (r.prom < S.promMin) why.push('꼭대기 흐림 ' + r.prom.toFixed(3));
+      if (r.sep < S.sepMin) why.push('멀리 떨어진 다른 각도와 비김(차 ' + r.sep.toFixed(3) + ')');
+      if (f.score.s < S.minScore) why.push('점수 낮음 ' + f.score.s.toFixed(3));
+      if (gain < S.minGain) why.push('지금보다 ' + (gain >= 0 ? '+' : '') + gain.toFixed(3) + '뿐');
+      if (f.score.cover < S.minCover) why.push('겹침 ' + Math.round(f.score.cover * 100) + '%');
+      r.gain = gain; r.why = why;
+      if (!S.apply || why.length) return;
+      S.cam[a] = { mask: masks[a], R: f.R, cx: f.cx, crownY: f.crownY, s: f.s, sy: f.sy };
+      S.yaw[a] = { deg: f.p.yaw, mask: masks[a] }; out.applied[a] = f.p.yaw; changed = true;
+    });
     sides.forEach(function (a) {
-      var r = out.views[a]; if (!r || r.err || r.meas) return;
+      var r = out.views[a]; if (!r || r.err || r.meas || (S.applyMeasured && S.fitMore)) return;
       var sign = a === 'left' ? 1 : -1, corr = sign * Math.max(S.minDeg, Math.min(S.maxDeg, Math.abs(r.est) - bias));
       r.corr = corr;
       if (!S.apply || !ok || r.edge) return;
@@ -10778,16 +10872,23 @@ var VIEW_SEAM = (function () {
   S.lines = function () {
     var o = S.last; if (!o) return [TAG + ' 아직 안 함'];
     if (o.note) return [TAG + ' ' + o.note];
-    var L = [TAG + ' 기준 ' + S.ref + ' · ' + o.ms + 'ms · 겉면 두께 ' + S.thickCm + 'cm · 잔결 반경 ' + S.hpPx + 'px · 무게 결 ' + S.wOri + '/밝기 ' + S.wLum + ' (끄기 ?seam=0 · 재기만 VIEW_SEAM.apply=false)'];
+    var L = [TAG + ' 기준 ' + S.ref + ' · ' + o.ms + 'ms · 씌운 면 <b>' + (o.surf || '-') + '</b> · 겉면 두께(타원체일 때) ' + S.thickCm + 'cm · 잔결 반경 ' + S.hpPx + 'px · 무게 결 ' + S.wOri + '/밝기 ' + S.wLum + ' (끄기 ?seam=0 · 재기만 VIEW_SEAM.apply=false)'];
     Object.keys(o.views).forEach(function (a) {
       var r = o.views[a];
       if (r.err) { L.push('  ' + a + ': 못 잼 — ' + r.err); return; }
       var b = r.best, c = r.cur;
       L.push('  ' + a + ': 이음새 ' + r.est.toFixed(1) + '°' + (r.edge ? '(범위 끝 — 못 믿음)' : '') + ' · 점수 ' + b.s.toFixed(3) + '(결 ' + b.ori.toFixed(3) + (b.lum != null ? ' · 밝기 ' + b.lum.toFixed(3) : ' · 밝기 없음') + ' · 겹침 ' + Math.round(b.cover * 100) + '% · 가로 ' + (b.dx >= 0 ? '+' : '') + b.dx + 'px)'
-        + ' · 꼭대기 두드러짐 ' + r.prom.toFixed(3)
+        + ' · 꼭대기 두드러짐 ' + r.prom.toFixed(3) + ' · 두 번째 꼭대기와 차 ' + (r.sep != null ? r.sep.toFixed(3) : '-')
         + ' | 지금 ' + r.curDeg.toFixed(1) + '°' + (c ? '(점수 ' + c.s.toFixed(3) + ')' : '')
         + (r.meas ? ' | 실측 ' + r.meas.deg.toFixed(1) + '°(' + r.meas.tier + ') → 검증 오차 ' + (r.errDeg >= 0 ? '+' : '') + r.errDeg.toFixed(1) + '°' : ' | 실측 없음 → 치우침 뺀 값 ' + (r.corr != null ? r.corr.toFixed(1) + '°' : '-')
           + (o.applied[a] != null ? ' → <b>적용</b>' : (!S.apply ? ' → 재기만' : !o.ok ? (o.checked ? ' → 안 함(검증 오차 ' + S.tolDeg + '° 넘음)' : ' → 안 함(검증할 실측 옆 사진 없음)') : r.edge ? ' → 안 함(범위 끝)' : ' → 안 함(차이 ' + S.minChangeDeg + '° 미만)'))));
+    });
+    Object.keys(o.views).forEach(function (a) {
+      var r = o.views[a]; if (!r || !r.fit) return; var f = r.fit, q = f.p, sg = function (v, d) { return (v >= 0 ? '+' : '') + v.toFixed(d == null ? 1 : d); };
+      L.push('    ↳ ' + a + ' 같이 맞춤: yaw ' + q.yaw.toFixed(1) + '° · 롤 ' + sg(q.roll) + '° · 배율 ×' + q.k.toFixed(2) + ' · 가로 ' + sg(f.dxCm) + 'cm · 세로 ' + sg(f.dyCm) + 'cm → 점수 ' + f.score.s.toFixed(3)
+        + '(결 ' + f.score.ori.toFixed(3) + (f.score.lum != null ? ' · 밝기 ' + f.score.lum.toFixed(3) : '') + ' · 겹침 ' + Math.round(f.score.cover * 100) + '%) · 지금보다 ' + sg(r.gain || 0, 3)
+        + ' · 축별 뚜렷함(양옆 떨어짐) ' + Object.keys(f.sharp).map(function (k) { return k + ' ' + f.sharp[k].toFixed(3); }).join(' ')
+        + (o.applied[a] != null ? ' → <b>카메라 바꿈</b>(3D 다시 만듦)' : ' → 안 넣음' + (r.why && r.why.length ? '(' + r.why.join(' · ') + ')' : '')));
     });
     if (o.checked) L.push('  검증: 실측 옆 사진에서 평균 치우침 ' + (o.bias >= 0 ? '+' : '') + o.bias.toFixed(1) + '° · ' + (o.ok ? '통과' : '실패') + '(허용 ±' + S.tolDeg + '°)');
     return L;
@@ -10806,8 +10907,25 @@ var VIEW_SEAM = (function () {
       else if (cb) cb();
     });
   };
-  S._test = { makeField: makeField, estimate: estimate, rotYaw: rotYaw, yawOf: yawOf, scoreAt: scoreAt };
-  try { console.log(TAG + ' 설치 — 정면 사진과의 이음새(겉면 잔결·잔밝기)로 옆 사진 각도를 재고, 실측 옆 사진으로 검증되면 실측 없는 쪽을 고침 · 끄기 ?seam=0'); } catch (e) {}
+  /* (2026-12-05) 13c 뷰캘리 자리에서 부름 — 이음새로 맞춘 카메라 전체를 넣음(가운데·정수리·자는 절댓값 · 포즈는 R을 풀어서) */
+  function wrapPi(a) { while (a > Math.PI) a -= 2 * Math.PI; while (a < -Math.PI) a += 2 * Math.PI; return a; }
+  function decompose(R, near) {
+    var sy = Math.max(-1, Math.min(1, -R[6])), y1 = Math.asin(sy), cand = [y1, Math.PI - y1], best = null;
+    cand.forEach(function (y) { var cy = Math.cos(y); if (Math.abs(cy) < 1e-6) return;
+      var p = Math.atan2(R[7] / cy, R[8] / cy), r = Math.atan2(R[3] / cy, R[0] / cy);
+      var d = Math.abs(wrapPi(y - near.yaw)) + Math.abs(wrapPi(p - (near.pitch || 0))) + Math.abs(wrapPi(r - (near.roll || 0)));
+      if (!best || d < best.d) best = { d: d, yaw: near.yaw + wrapPi(y - near.yaw), pitch: (near.pitch || 0) + wrapPi(p - (near.pitch || 0)), roll: (near.roll || 0) + wrapPi(r - (near.roll || 0)) }; });
+    return best || near;
+  }
+  S.applyTo = function (angle, v) {
+    var f = S.cam[angle]; if (!f || !S.on) return false;
+    if (!(state.hairMasks && state.hairMasks[angle] === f.mask)) { delete S.cam[angle]; return false; }
+    var p = decompose(f.R, v.pose); v.pose = { yaw: p.yaw, pitch: p.pitch, roll: p.roll };
+    v.cx = f.cx; v.crownY = f.crownY; v.s = f.s; v.sy = f.sy;
+    return true;
+  };
+  S._test = { makeField: makeField, estimate: estimate, rotYaw: rotYaw, yawOf: yawOf, scoreAt: scoreAt, hullSurface: hullSurface, refine: refine, surface: surface, liftRef: liftRef, S: S };
+  try { console.log(TAG + ' 설치(v2 12-05) — 정면 사진을 <b>헐 겉면</b>에 씌워 옆 사진과 무늬(잔결·잔밝기)를 겹쳐 yaw·롤·배율·가로·세로를 맞추고, 꼭대기가 뚜렷하면 카메라를 바꿔 3D를 다시 만듦 · 예전 동작 VIEW_SEAM.hull=false·fitMore=false·applyMeasured=false · 끄기 ?seam=0'); } catch (e) {}
   return S;
 })();
 

@@ -1823,6 +1823,11 @@ function buildHairStrandsFromPaths(){
       if(VIEW_FIX.applyTo(angle, vf)){ cxUse = vf.cx; crownY = vf.crownY; sX = vf.s; sy = vf.sy; pose2 = vf.pose;
         cos2b = Math.cos(pose2.yaw)**2; sin2b = Math.sin(pose2.yaw)**2;
         console.log('[사진 정렬·1단계] ' + angle + ' 적용 — 가운데 ' + cxUse.toFixed(1) + 'px · 정수리 ' + crownY.toFixed(1) + 'px · 자 ' + sy.toFixed(5) + ' · 위아래 ' + (pose2.pitch*180/Math.PI).toFixed(1) + '°'); } } }catch(e){ console.warn('[사진 정렬·1단계] 적용 실패 — 그대로', e); }
+    /* (2026-12-05) 이음새(17b VIEW_SEAM v2)로 맞춘 카메라 — 헐 겉면에 씌운 사진 무늬 겹침으로 yaw·롤·배율·가운데·정수리 */
+    try{ if(typeof VIEW_SEAM !== 'undefined' && VIEW_SEAM.applyTo){ const vs = { cx: cxUse, crownY, s: sX, sy, pose: pose2 };
+      if(VIEW_SEAM.applyTo(angle, vs)){ cxUse = vs.cx; crownY = vs.crownY; sX = vs.s; sy = vs.sy; pose2 = vs.pose;
+        cos2b = Math.cos(pose2.yaw)**2; sin2b = Math.sin(pose2.yaw)**2;
+        console.log('[이음새 각도] ' + angle + ' 카메라 적용 — yaw ' + (pose2.yaw*180/Math.PI).toFixed(1) + '° · 롤 ' + ((pose2.roll||0)*180/Math.PI).toFixed(1) + '° · 가운데 ' + cxUse.toFixed(1) + 'px · 정수리 ' + crownY.toFixed(1) + 'px · 자 ' + sy.toFixed(5)); } } }catch(e){ console.warn('[이음새 각도] 적용 실패', e); }
     views[angle] = { rec, maskInf, cx:cxUse, crownY, s: sX, sy, pose: pose2, cos2: cos2b, sin2: sin2b,
                      Rb: (typeof composeRotationZYX === 'function') ? composeRotationZYX(pose2.yaw, pose2.pitch || 0, pose2.roll || 0) : null };
   });
@@ -2486,8 +2491,6 @@ function buildHairStrandsFromPaths(){
   // (2026-08-01) field를 함께 stash — 되쏘기·이식 쪽에서 결을 다시 참조할 수 있게.
   /* (2026-11-29) 다른 사진들로 깊이 주기 — 54 LIFT_DEPTH(자기 사진 시선 따라 앞뒤로만) */
   try{ if(typeof LIFT_DEPTH !== 'undefined' && LIFT_DEPTH.on && occProbe) LIFT_DEPTH.apply(canonicalStrands, occProbe, yTop, CY, viewCal); }catch(eLD){ console.warn('[깊이 주기] 실패', eLD); }
-  /* (2026-12-03) 3D 맞춤 — lift0 가닥(다른 사진 것)으로 사진마다 카메라 곡선 기록(56 CROSS_FIT · 기록만) */
-  try{ if(typeof CROSS_FIT !== 'undefined' && CROSS_FIT.on && occProbe) CROSS_FIT.run(canonicalStrands, occProbe, yTop, CY); if(CROSS_FIT.applyFit) CROSS_FIT.applyFit(canonicalStrands, occProbe, yTop, CY, viewCal); }catch(eCF){ console.warn('[3D 맞춤] 실패', eCF); }
   /* (2026-11-28) 올린 직후 가닥을 따로 남김 — 다시 기르기·가닥 수 맞추기가 모델을 바꾸기 <b>전</b> 상태(51 STAGE_DIAG 'lift0') */
   if(typeof STAGE_TAG !== 'undefined' && STAGE_TAG.on) STAGE_TAG.lifted = canonicalStrands.slice();
   try{ if(typeof STAGE_TAG !== 'undefined' && STAGE_TAG.audit) STAGE_TAG.audit('lift0', canonicalStrands); }catch(eTg){}

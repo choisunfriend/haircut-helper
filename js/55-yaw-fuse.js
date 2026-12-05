@@ -244,6 +244,7 @@ const YAW_FUSE = {
     window.getViewYawDeg = function(angle){
       const raw = orig(angle);
       if(!YAW_FUSE.on || (angle !== 'left' && angle !== 'right')) return raw;
+      try{ const sy = (typeof VIEW_SEAM !== 'undefined' && VIEW_SEAM.cam && VIEW_SEAM.cam[angle]) ? VIEW_SEAM.yawFor(angle) : null; if(sy != null) return sy; }catch(e){}   // (2026-12-05) 이음새로 카메라를 바꿨으면 그 값(viewCal과 한 값)
       let pnp = null; try{ const s = getViewPoseSource(angle); if(s.tier === 'pnp') pnp = s.lm.poseYawDeg; }catch(e){}
       const r = YAW_FUSE.fuse(angle, pnp);
       return (r && isFinite(r.deg)) ? r.deg : raw;
