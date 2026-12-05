@@ -2241,8 +2241,8 @@ function VIEW_FIT_COMPARE(){
   const L = (typeof FACE_YAW_FIT !== 'undefined' && FACE_YAW_FIT.last) || {};
   const Hs = (typeof HULL_ALIGN !== 'undefined' && HULL_ALIGN.last && HULL_ALIGN.last.sim) || null;
   const f = v=> v == null || !isFinite(v) ? '   -  ' : ((v > 0 ? '+' : '') + Math.round(v) + '°').padStart(6);
-  const out = ['[옆 사진 맞춤 비교] 얼굴 기준 각도 vs 헐 기준 배율·롤 (기록만 — 지금 쓰는 각도는 「투표」)',
-    '  사진   투표   PnP  점맞춤  윤곽  닮음윤곽(배율·롤)      점+닮음 | 헐 회전 맞춤: 피치·롤·배율·겹침↑'];
+  const out = ['[옆 사진 맞춤 비교] 얼굴 기준 각도 vs 헐 기준 배율·롤 (기록만 — 지금 쓰는 각도는 「적용」 = 축(뚜렷할 때) 아니면 PnP)',
+    '  사진   적용   PnP  점맞춤  윤곽  닮음윤곽(배율·롤)      점+닮음 | 헐 회전 맞춤: 피치·롤·배율·겹침↑'];
   ['left', 'right', 'back'].forEach(a=>{
     const r = L[a] || {}, O = r.outline || {}, Q = r.sim || {}, h = Hs && Hs.by && Hs.by[a];
     let fused = r.fused; if(fused == null && a !== 'back'){ try{ fused = getViewYawDeg(a); }catch(e){} }

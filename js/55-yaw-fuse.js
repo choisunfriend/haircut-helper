@@ -30,6 +30,7 @@
    ══════════════════════════════════════════════════════════════════ */
 const YAW_FUSE = {
   on: true,
+  steer: false,         // (12-05) 각도는 축(57)→PnP만. 투표는 기록만 — true면 예전처럼 FACE_ANCHOR·3D 진입 대기에 관여
   pnpTrust: 30, minDeg: 12, maxDeg: 95, warnDeg: 12, face2DTol: 6,
   eyeDz: 0.25,          // 눈 바깥 끝 − 안쪽 깊이(뒤) ÷ 눈→입 세로 · 표준(≈1.2cm / 4.8cm)
   rule: 'max',          // (c) 얼굴 기반 표(pnp·face2D·pose)는 틀릴 때 늘 작게 읽음 → 최댓값 · 'median'이면 예전
@@ -250,7 +251,7 @@ const YAW_FUSE = {
       return (r && isFinite(r.deg)) ? r.deg : raw;
     };
   }
-  try{ if(typeof FACE_ANCHOR !== 'undefined' && YAW_FUSE.on) FACE_ANCHOR.usePose2D = false; }catch(e){}
+  try{ if(typeof FACE_ANCHOR !== 'undefined' && YAW_FUSE.on && YAW_FUSE.steer) FACE_ANCHOR.usePose2D = false; }catch(e){}
   /* 포즈 모델 — 정면·옆 사진마다 잼(얼굴이 있어도) */
   try{
     if(typeof SIDE_POSE_YAW !== 'undefined'){
@@ -272,7 +273,7 @@ const YAW_FUSE = {
       const ready = () => ['front', 'left', 'right'].every(a => !(state.shots && state.shots[a]) || poseRec(a));
       window.buildNeutralHair3D = function(){   // 콜백 방식 그대로 — 포즈가 다 재져 있으면 바로, 아니면 잰 뒤에
         const self = this, args = arguments;
-        if(!YAW_FUSE.on || ready()) return bn.apply(self, args);
+        if(!YAW_FUSE.on || !YAW_FUSE.steer || ready()) return bn.apply(self, args);
         YAW_FUSE.ensureAll().then(() => bn.apply(self, args), () => bn.apply(self, args));
       };
     }
@@ -283,5 +284,5 @@ const YAW_FUSE = {
       window.posePanelLines = function(){ const o = pl(); try{ YAW_FUSE.lines().forEach(l => o.push(l)); }catch(e){} return o; };
     }
   }catch(e){}
-  try{ console.log('[각도 투표] 설치(c) — 얼굴 기반 표(pnp·얼굴2D·포즈) 최댓값 · 얼굴 감지 실패면 ≥75°와 가까운 눈 단축 · 어깨·코 끝 윤곽은 기록만 · 리프트·두상·viewCal 한 값 · 끄기 YAW_FUSE.on=false'); }catch(e){}
+  try{ console.log('[각도 투표] 설치(c) — 얼굴 기반 표(pnp·얼굴2D·포즈) 최댓값 · 얼굴 감지 실패면 ≥75°와 가까운 눈 단축 · 어깨·코 끝 윤곽은 기록만 · 기록만(각도는 축→PnP · 예전 YAW_FUSE.steer=true) · 끄기 YAW_FUSE.on=false'); }catch(e){}
 })();
